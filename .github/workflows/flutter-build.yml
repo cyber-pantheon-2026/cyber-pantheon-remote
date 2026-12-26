@@ -53,19 +53,15 @@ jobs:
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
             mkdir -p android/app
             echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/upload-keystore.jks
-            cat > android/key.properties <<EOF
-          storePassword=$ANDROID_KEYSTORE_PASSWORD
-          keyPassword=$ANDROID_KEY_PASSWORD
-          keyAlias=$ANDROID_KEY_ALIAS
-          storeFile=upload-keystore.jks
-          EOF
+            printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=upload-keystore.jks\n' \
+              "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEY_PASSWORD" "$ANDROID_KEY_ALIAS" > android/key.properties
             echo "signed=true" >> "$GITHUB_OUTPUT"
             echo "Release keystore configured from GitHub Secrets."
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
             echo "Release keystore secrets not set; safely falling back to debug signing for CI validation."
           fi
-      - name: Scaffold Android platform files, Play applicationId, signing & launcher icon
+      - name: Scaffold Android platform files, Play applicationId & signing
         working-directory: app
         run: |
           flutter create --platforms=android --org io.github.cyberpantheon2026 --project-name cyber_pantheon_remote_app .
@@ -98,7 +94,6 @@ jobs:
           gradle_groovy = Path('android/app/build.gradle')
           if gradle_kts.exists():
               g = gradle_kts.read_text(encoding='utf-8')
-              # Add Properties import & key.properties loader at top
               loader = (
                   "import java.util.Properties\n"
                   "import java.io.FileInputStream\n\n"
@@ -150,33 +145,11 @@ jobs:
               gradle_groovy.write_text(g, encoding='utf-8')
               print('Patched android/app/build.gradle for Play Store applicationId.')
           PY
-      - name: Apply custom Launcher Icon (if store/google_play/app_icon_512.png exists)
+      - name: Apply Cute Gemini App Icon (Android Legacy + Adaptive API 26+)
         working-directory: app
         run: |
-          if [ -f "../store/google_play/app_icon_512.png" ]; then
-            python3 -m pip install --quiet pillow
-            python3 - <<'PY'
-            from pathlib import Path
-            from PIL import Image
-            src = Path('../store/google_play/app_icon_512.png')
-            sizes = {
-                'mipmap-mdpi': 48,
-                'mipmap-hdpi': 72,
-                'mipmap-xhdpi': 96,
-                'mipmap-xxhdpi': 144,
-                'mipmap-xxxhdpi': 192,
-            }
-            with Image.open(src) as im:
-                im = im.convert('RGBA')
-                for folder, px in sizes.items():
-                    dst = Path('android/app/src/main/res') / folder / 'ic_launcher.png'
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    im.resize((px, px), Image.Resampling.LANCZOS).save(dst, 'PNG')
-            print('Applied custom app_icon_512.png to Android mipmap-* launcher icons!')
-            PY
-          else
-            echo "store/google_play/app_icon_512.png not found yet; keeping default Flutter launcher icon."
-          fi
+          python3 -m pip install --quiet pillow
+          python3 ../scripts/apply_app_icons.py
       - name: Install Flutter dependencies
         working-directory: app
         run: flutter pub get
@@ -255,6 +228,11 @@ jobs:
               pod_txt = re.sub(r"#?\s*platform :ios, '[0-9.]+'", "platform :ios, '15.5'", pod_txt)
               podfile.write_text(pod_txt, encoding='utf-8')
           PY
+      - name: Apply Cute Gemini App Icon (iOS AppIcon.appiconset)
+        working-directory: app
+        run: |
+          python3 -m pip install --quiet pillow
+          python3 ../scripts/apply_app_icons.py
       - name: Install Flutter dependencies
         working-directory: app
         run: flutter pub get
@@ -308,9 +286,13 @@ jobs:
 
             Direct-connection remote control suite for **Antigravity IDE** (LAN IP / DDNS + Router Port Forwarding, default port `48731`, zero relay servers).
 
+            ### What's New in ${{ github.ref_name }}
+            - **Custom Cute Gemini App Icon**: Replaced default Flutter logo across Android Legacy (`mipmap-*`), Android Adaptive Icon (API 26+, `#150D2E`), iOS `AppIcon.appiconset`, and Google Play Store (`app_icon_512.png`).
+            - **Google Play App Bundle (`.aab`)**: Official `applicationId` (`io.github.cyberpantheon2026.remote`) + Play Store release signing pipeline + `PLAY_STORE_LISTING_GUIDE.md`.
+
             ### Included Assets
             - **`cyber-pantheon-remote-android.aab`** — Google Play Store Android App Bundle (`io.github.cyberpantheon2026.remote`)
-            - **`cyber-pantheon-remote-android.apk`** — Direct-install Android APK
+            - **`cyber-pantheon-remote-android.apk`** — Direct-install Android APK (with Cute Gemini launcher icon)
             - **`cyber-pantheon-remote-1.1.0.vsix`** — Antigravity IDE / VS Code extension
           files: |
             dist/cyber-pantheon-remote-android.aab
