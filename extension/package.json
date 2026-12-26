@@ -1,0 +1,101 @@
+{
+  "name": "cyber-pantheon-remote",
+  "displayName": "Cyber Pantheon Remote",
+  "description": "Control and monitor your local Google Antigravity IDE workspaces, conversations, and quota from your phone (Flutter companion app) over LAN or Cloudflare Tunnel.",
+  "version": "1.0.0",
+  "publisher": "cyber-pantheon-2026",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cyber-pantheon-2026/cyber-pantheon-remote"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onView:cyberPantheonRemote.sidebarView"
+  ],
+  "main": "./src/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "cyber-pantheon-remote",
+          "title": "Cyber Pantheon Remote",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "cyber-pantheon-remote": [
+        {
+          "type": "webview",
+          "id": "cyberPantheonRemote.sidebarView",
+          "name": "Remote Control"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "cyberPantheonRemote.start",
+        "title": "Cyber Pantheon Remote: Start Server"
+      },
+      {
+        "command": "cyberPantheonRemote.stop",
+        "title": "Cyber Pantheon Remote: Stop Server"
+      },
+      {
+        "command": "cyberPantheonRemote.regenerateToken",
+        "title": "Cyber Pantheon Remote: Regenerate Access Token"
+      },
+      {
+        "command": "cyberPantheonRemote.copyToken",
+        "title": "Cyber Pantheon Remote: Copy Access Token"
+      }
+    ],
+    "configuration": {
+      "title": "Cyber Pantheon Remote",
+      "properties": {
+        "cyberPantheonRemote.port": {
+          "type": "number",
+          "default": 48731,
+          "minimum": 1024,
+          "maximum": 65535,
+          "description": "Local HTTP + WebSocket port for the Cyber Pantheon Remote server (default: 48731)."
+        },
+        "cyberPantheonRemote.host": {
+          "type": "string",
+          "default": "0.0.0.0",
+          "description": "Bind address (0.0.0.0 for LAN + Cloudflare Tunnel, or 127.0.0.1 for Cloudflare Tunnel only)."
+        },
+        "cyberPantheonRemote.token": {
+          "type": "string",
+          "default": "",
+          "description": "Bearer access token required for all API/WebSocket calls (auto-generated if empty)."
+        },
+        "cyberPantheonRemote.publicUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Optional public URL (e.g. https://remote.yourdomain.com) embedded in the pairing QR Code."
+        },
+        "cyberPantheonRemote.autoStart": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically start the remote server when Antigravity / VS Code launches."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test test/server.test.mjs",
+    "package": "npx --yes @vscode/vsce package --no-dependencies --allow-missing-repository"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4",
+    "ws": "^8.18.0"
+  }
+}

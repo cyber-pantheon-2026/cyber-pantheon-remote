@@ -1,0 +1,10 @@
+node_modules/
+*.log
+.env
+.env.*
+app/build/
+app/.dart_tool/
+app/.flutter-plugins*
+app/.packages
+app/android/.gradle/
+app/ios/Pods/

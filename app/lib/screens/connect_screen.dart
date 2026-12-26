@@ -1,0 +1,321 @@
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import '../models/remote_models.dart';
+import '../services/remote_api.dart';
+import 'dashboard_screen.dart';
+
+class ConnectScreen extends StatefulWidget {
+  final ServerConfig? initialConfig;
+
+  const ConnectScreen({super.key, this.initialConfig});
+
+  @override
+  State<ConnectScreen> createState() => _ConnectScreenState();
+}
+
+class _ConnectScreenState extends State<ConnectScreen> {
+  late final TextEditingController _urlController;
+  late final TextEditingController _portController;
+  late final TextEditingController _tokenController;
+  bool _obscureToken = true;
+  bool _connecting = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _urlController = TextEditingController(
+      text: widget.initialConfig?.baseUrl ?? 'http://192.168.0.133',
+    );
+    _portController = TextEditingController(
+      text: '${widget.initialConfig?.port ?? 48731}',
+    );
+    _tokenController = TextEditingController(
+      text: widget.initialConfig?.token ?? '',
+    );
+  }
+
+  @override
+  void dispose() {
+    _urlController.dispose();
+    _portController.dispose();
+    _tokenController.dispose();
+    super.dispose();
+  }
+
+  void _applyQrPayload(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return;
+
+    try {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is Map<String, dynamic>) {
+        final url = (decoded['url'] ?? decoded['baseUrl'] ?? decoded['host'])?.toString();
+        final port = decoded['port']?.toString();
+        final token = decoded['token']?.toString();
+        setState(() {
+          if (url != null && url.isNotEmpty) _urlController.text = url;
+          if (port != null && port.isNotEmpty) _portController.text = port;
+          if (token != null && token.isNotEmpty) _tokenController.text = token;
+          _error = null;
+        });
+        return;
+      }
+    } catch (_) {
+      // Fall through to URI parsing.
+    }
+
+    final uri = Uri.tryParse(trimmed);
+    if (uri != null && uri.host.isNotEmpty) {
+      final token = uri.queryParameters['token'] ?? '';
+      final scheme = uri.scheme == 'https' ? 'https' : 'http';
+      setState(() {
+        _urlController.text = '$scheme://${uri.host}';
+        if (uri.hasPort) {
+          _portController.text = '${uri.port}';
+        } else if (scheme == 'https') {
+          _portController.text = '443';
+        }
+        if (token.isNotEmpty) _tokenController.text = token;
+        _error = null;
+      });
+    }
+  }
+
+  Future<void> _openQrScanner() async {
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) {
+        var handled = false;
+        return Dialog(
+          backgroundColor: const Color(0xFF1C1429),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          child: SizedBox(
+            width: 340,
+            height: 400,
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.qr_code_scanner, color: Color(0xFF4FACFE)),
+                      const SizedBox(width: 8),
+                      const Expanded(
+                        child: Text(
+                          'Scan Antigravity QR Code',
+                          style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.close),
+                        onPressed: () => Navigator.of(ctx).pop(),
+                      ),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: ClipRRect(
+                    borderRadius: const BorderRadius.vertical(bottom: Radius.circular(16)),
+                    child: MobileScanner(
+                      onDetect: (capture) {
+                        if (handled) return;
+                        for (final barcode in capture.barcodes) {
+                          final value = barcode.rawValue;
+                          if (value != null && value.isNotEmpty) {
+                            handled = true;
+                            Navigator.of(ctx).pop(value);
+                            break;
+                          }
+                        }
+                      },
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+
+    if (result != null && mounted) {
+      _applyQrPayload(result);
+    }
+  }
+
+  Future<void> _connect() async {
+    final baseUrl = _urlController.text.trim();
+    final port = int.tryParse(_portController.text.trim()) ?? 48731;
+    final token = _tokenController.text.trim();
+
+    if (baseUrl.isEmpty || token.isEmpty) {
+      setState(() => _error = 'Please enter both Server URL and Access Token.');
+      return;
+    }
+
+    setState(() {
+      _connecting = true;
+      _error = null;
+    });
+
+    final config = ServerConfig(baseUrl: baseUrl, port: port, token: token);
+    final api = RemoteApiClient(config);
+
+    try {
+      final healthy = await api.checkHealth();
+      if (!healthy) {
+        throw Exception('Health check failed at ${config.resolvedHttpBase}/health');
+      }
+      await api.fetchStatus();
+
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('cp_remote_url', baseUrl);
+      await prefs.setInt('cp_remote_port', port);
+      await prefs.setString('cp_remote_token', token);
+
+      if (!mounted) return;
+      Navigator.of(context).pushReplacement(
+        MaterialPageRoute(builder: (_) => DashboardScreen(config: config)),
+      );
+    } catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _error = err.toString().replaceFirst('Exception: ', '');
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _connecting = false);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Icon(
+                    Icons.auto_awesome,
+                    size: 52,
+                    color: Color(0xFFFB7299),
+                  ),
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Cyber Pantheon Remote',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 24,
+                      fontWeight: FontWeight.bold,
+                      letterSpacing: 0.4,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Connect to your Antigravity IDE extension via LAN or Cloudflare Tunnel',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: Colors.white.withValues(alpha: 0.7),
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(18),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: _connecting ? null : _openQrScanner,
+                            icon: const Icon(Icons.qr_code_scanner),
+                            label: const Text('Scan Sidebar QR Code'),
+                          ),
+                          const SizedBox(height: 16),
+                          TextField(
+                            controller: _urlController,
+                            decoration: const InputDecoration(
+                              labelText: 'Server URL (LAN IP or https://tunnel)',
+                              hintText: 'http://192.168.0.133 or https://remote.example.com',
+                              prefixIcon: Icon(Icons.dns_outlined),
+                              border: OutlineInputBorder(),
+                            ),
+                            keyboardType: TextInputType.url,
+                          ),
+                          const SizedBox(height: 14),
+                          TextField(
+                            controller: _portController,
+                            decoration: const InputDecoration(
+                              labelText: 'Port (ignored for https:// tunnels)',
+                              hintText: '48731',
+                              prefixIcon: Icon(Icons.numbers),
+                              border: OutlineInputBorder(),
+                            ),
+                            keyboardType: TextInputType.number,
+                          ),
+                          const SizedBox(height: 14),
+                          TextField(
+                            controller: _tokenController,
+                            obscureText: _obscureToken,
+                            decoration: InputDecoration(
+                              labelText: 'Bearer Access Token',
+                              prefixIcon: const Icon(Icons.vpn_key_outlined),
+                              suffixIcon: IconButton(
+                                icon: Icon(
+                                  _obscureToken ? Icons.visibility : Icons.visibility_off,
+                                ),
+                                onPressed: () =>
+                                    setState(() => _obscureToken = !_obscureToken),
+                              ),
+                              border: const OutlineInputBorder(),
+                            ),
+                          ),
+                          if (_error != null) ...[
+                            const SizedBox(height: 12),
+                            Container(
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: Colors.redAccent.withValues(alpha: 0.14),
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: Colors.redAccent.withValues(alpha: 0.5)),
+                              ),
+                              child: Text(
+                                _error!,
+                                style: const TextStyle(color: Colors.redAccent, fontSize: 12),
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 18),
+                          FilledButton.icon(
+                            onPressed: _connecting ? null : _connect,
+                            icon: _connecting
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(strokeWidth: 2),
+                                  )
+                                : const Icon(Icons.link),
+                            label: Text(_connecting ? 'Connecting...' : 'Connect'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
