@@ -8,11 +8,17 @@ import WebSocket from 'ws';
 import storeMod from '../src/antigravityStore.js';
 import serverMod from '../src/remoteServer.js';
 
-const { createAntigravityStore, parseAgyUsagePayload } = storeMod;
+const { createAntigravityStore, parseAgyUsagePayload, extractImageRefsFromText } = storeMod;
 const { createRemoteServer } = serverMod;
 
-describe('Cyber Pantheon Remote Extension Server v1.2.0', () => {
+describe('Cyber Pantheon Remote Extension Server v1.3.0', () => {
   let tmpDir;
+  let workspaceDir;
+  let outsideDir;
+  let sampleBrainPng;
+  let sampleWsWebp;
+  let outsidePng;
+  let sampleTxt;
   let srv;
   let baseUrl;
   let wsUrl;
@@ -25,6 +31,29 @@ describe('Cyber Pantheon Remote Extension Server v1.2.0', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cp-remote-test-'));
     const dbPath = path.join(tmpDir, 'conversation_summaries.db');
     const brainDir = path.join(tmpDir, 'brain');
+    workspaceDir = path.join(tmpDir, 'workspace_proj');
+    outsideDir = path.join(tmpDir, 'outside_secret');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    // Minimal valid 1x1 PNG bytes
+    const pngBytes = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+      'hex'
+    );
+    const uploadDir = path.join(brainDir, 'conv-001', '.user_uploaded');
+    fs.mkdirSync(uploadDir, { recursive: true });
+    sampleBrainPng = path.join(uploadDir, 'hero_preview.png');
+    fs.writeFileSync(sampleBrainPng, pngBytes);
+
+    sampleWsWebp = path.join(workspaceDir, 'render_frame.webp');
+    fs.writeFileSync(sampleWsWebp, Buffer.from('RIFF\x10\x00\x00\x00WEBPVP8 '));
+
+    outsidePng = path.join(outsideDir, 'secret.png');
+    fs.writeFileSync(outsidePng, pngBytes);
+
+    sampleTxt = path.join(workspaceDir, 'secrets.txt');
+    fs.writeFileSync(sampleTxt, 'top-secret-text');
 
     const db = new DatabaseSync(dbPath);
     db.exec(`
@@ -64,13 +93,17 @@ describe('Cyber Pantheon Remote Extension Server v1.2.0', () => {
       path.join(logDir, 'transcript.jsonl'),
       [
         JSON.stringify({ role: 'user', text: 'Build cyber-pantheon-remote', input_tokens: 1200, output_tokens: 300, cache_read_tokens: 5000, model: 'gemini-4-neon-high' }),
-        JSON.stringify({ role: 'assistant', text: 'On it! Server ready on port 48731.' }),
+        JSON.stringify({
+          role: 'assistant',
+          text: `On it! Preview [hero_preview.png](file://${sampleBrainPng}) and ![render](${sampleWsWebp})`,
+        }),
       ].join('\n') + '\n'
     );
 
     const store = createAntigravityStore({
       dbPath,
       brainDir,
+      allowedMediaRoots: [workspaceDir],
       autoWarmQuota: false,
       fetchQuota: async () => {
         quotaFetchCount++;
@@ -135,12 +168,12 @@ describe('Cyber Pantheon Remote Extension Server v1.2.0', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('GET /health succeeds without authentication and reports v1.2.0', async () => {
+  it('GET /health succeeds without authentication and reports v1.3.0', async () => {
     const r = await fetch(`${baseUrl}/health`);
     assert.equal(r.status, 200);
     const j = await r.json();
     assert.equal(j.ok, true);
-    assert.equal(j.version, '1.2.0');
+    assert.equal(j.version, '1.3.0');
   });
 
   it('rejects missing token (401) and missing username (400 USERNAME_REQUIRED)', async () => {
@@ -320,5 +353,96 @@ describe('Cyber Pantheon Remote Extension Server v1.2.0', () => {
     assert.equal(offlineStatus.ok, true);
     assert.equal(offlineStatus.quota.live.available, false);
     assert.match(offlineStatus.quota.live.reason, /CLI offline/);
+  });
+
+  it('GET /api/media enforces strict image & root whitelist, supports ETag 304, and rejects traversal/non-images/symlinks', async () => {
+    const headers = {
+      Authorization: `Bearer ${TOKEN}`,
+      'X-Remote-Username': 'MediaViewer',
+    };
+
+    // 1. Conversation detail extracts image refs from markdown link + markdown image
+    const rConv = await fetch(`${baseUrl}/api/conversations/conv-001`, { headers });
+    const jConv = await rConv.json();
+    assert.equal(jConv.messages[1].images.length, 2);
+    assert.equal(jConv.messages[1].images[0].path, sampleBrainPng);
+    assert.equal(jConv.messages[1].images[1].path, sampleWsWebp);
+
+    // 2. Allowed PNG under brainDir returns 200 + ETag + Cache-Control
+    const rOk = await fetch(
+      `${baseUrl}/api/media?path=${encodeURIComponent(sampleBrainPng)}`,
+      { headers }
+    );
+    assert.equal(rOk.status, 200);
+    assert.equal(rOk.headers.get('content-type'), 'image/png');
+    assert.equal(rOk.headers.get('cache-control'), 'private, max-age=86400');
+    const etag = rOk.headers.get('etag');
+    assert.ok(etag && etag.length > 2);
+    const bodyBuf = Buffer.from(await rOk.arrayBuffer());
+    assert.ok(bodyBuf.length > 20);
+
+    // 3. Conditional GET with If-None-Match returns 304 Not Modified
+    const r304 = await fetch(
+      `${baseUrl}/api/media?path=${encodeURIComponent(sampleBrainPng)}`,
+      { headers: { ...headers, 'If-None-Match': etag } }
+    );
+    assert.equal(r304.status, 304);
+
+    // 4. Allowed WEBP under workspace folder returns 200
+    const rWs = await fetch(
+      `${baseUrl}/api/media?path=${encodeURIComponent(sampleWsWebp)}`,
+      { headers }
+    );
+    assert.equal(rWs.status, 200);
+    assert.equal(rWs.headers.get('content-type'), 'image/webp');
+
+    // 5. Path traversal attempt (..) escaping workspace -> 403 PATH_NOT_ALLOWED
+    const traversal = `${workspaceDir}/../outside_secret/secret.png`;
+    const rTrav = await fetch(
+      `${baseUrl}/api/media?path=${encodeURIComponent(traversal)}`,
+      { headers }
+    );
+    assert.equal(rTrav.status, 403);
+    assert.equal((await rTrav.json()).error, 'PATH_NOT_ALLOWED');
+
+    // 6. Direct outside path -> 403 PATH_NOT_ALLOWED
+    const rOut = await fetch(
+      `${baseUrl}/api/media?path=${encodeURIComponent(outsidePng)}`,
+      { headers }
+    );
+    assert.equal(rOut.status, 403);
+
+    // 7. Non-image file inside workspace -> 403 UNSUPPORTED_MEDIA_TYPE
+    const rTxt = await fetch(
+      `${baseUrl}/api/media?path=${encodeURIComponent(sampleTxt)}`,
+      { headers }
+    );
+    assert.equal(rTxt.status, 403);
+    assert.equal((await rTxt.json()).error, 'UNSUPPORTED_MEDIA_TYPE');
+
+    // 8. Symlink inside workspace pointing to outside image -> 403 PATH_NOT_ALLOWED
+    const escapeLink = path.join(workspaceDir, 'escape_link.png');
+    fs.symlinkSync(outsidePng, escapeLink);
+    const rSym = await fetch(
+      `${baseUrl}/api/media?path=${encodeURIComponent(escapeLink)}`,
+      { headers }
+    );
+    assert.equal(rSym.status, 403);
+
+    // 9. Missing file inside allowed root -> 404
+    const r404 = await fetch(
+      `${baseUrl}/api/media?path=${encodeURIComponent(path.join(workspaceDir, 'nope.png'))}`,
+      { headers }
+    );
+    assert.equal(r404.status, 404);
+
+    // 10. Bare path extraction helper test
+    const extracted = extractImageRefsFromText(
+      'Uploaded: /home/u/.user_uploaded/a.jpg and [b](file:///media/p/b.png#L1) and ![c](/tmp/c.gif)'
+    );
+    assert.deepEqual(
+      extracted.map((x) => x.path),
+      ['/media/p/b.png', '/tmp/c.gif', '/home/u/.user_uploaded/a.jpg']
+    );
   });
 });

@@ -10,6 +10,95 @@ const { WebSocketServer } = require('ws');
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB binary limit per upload
 const MAX_UPLOAD_JSON_BYTES = 22 * 1024 * 1024; // base64 overhead (~33%) + JSON wrapper
+const MAX_MEDIA_SERVE_BYTES = 30 * 1024 * 1024; // 30 MB max single image preview
+
+const MEDIA_MIME_BY_EXT = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+};
+
+function resolveSafeMediaFile(rawPath, allowedRoots) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) {
+    return { ok: false, status: 400, error: 'MISSING_PATH' };
+  }
+  if (rawPath.includes('\0')) {
+    return { ok: false, status: 403, error: 'PATH_NOT_ALLOWED' };
+  }
+
+  let candidate = rawPath.trim();
+  if (candidate.startsWith('file://')) {
+    try {
+      candidate = decodeURIComponent(new URL(candidate).pathname);
+    } catch {
+      return { ok: false, status: 400, error: 'INVALID_PATH' };
+    }
+  }
+  if (!path.isAbsolute(candidate)) {
+    return { ok: false, status: 403, error: 'PATH_NOT_ALLOWED' };
+  }
+
+  // Check raw path segments for explicit traversal attempts before resolution
+  const normalized = path.resolve(candidate);
+  const ext = path.extname(normalized).toLowerCase();
+  const mimeType = MEDIA_MIME_BY_EXT[ext];
+  if (!mimeType) {
+    return { ok: false, status: 403, error: 'UNSUPPORTED_MEDIA_TYPE' };
+  }
+
+  if (!fs.existsSync(normalized)) {
+    return { ok: false, status: 404, error: 'FILE_NOT_FOUND' };
+  }
+
+  let realFile;
+  let stat;
+  try {
+    realFile = fs.realpathSync(normalized);
+    stat = fs.statSync(realFile);
+  } catch {
+    return { ok: false, status: 404, error: 'FILE_NOT_FOUND' };
+  }
+
+  if (!stat.isFile()) {
+    return { ok: false, status: 403, error: 'PATH_NOT_ALLOWED' };
+  }
+
+  // Re-verify extension on realpath in case of symlink to non-image file
+  const realExt = path.extname(realFile).toLowerCase();
+  const realMime = MEDIA_MIME_BY_EXT[realExt];
+  if (!realMime) {
+    return { ok: false, status: 403, error: 'UNSUPPORTED_MEDIA_TYPE' };
+  }
+
+  if (stat.size > MAX_MEDIA_SERVE_BYTES) {
+    return { ok: false, status: 413, error: 'FILE_TOO_LARGE' };
+  }
+
+  // Enforce strict root whitelist on realpath
+  const validRoots = [];
+  for (const r of allowedRoots || []) {
+    if (typeof r !== 'string' || !r.trim()) continue;
+    try {
+      validRoots.push(fs.realpathSync(path.resolve(r.trim())));
+    } catch {
+      validRoots.push(path.resolve(r.trim()));
+    }
+  }
+
+  const isAllowed = validRoots.some((root) => {
+    const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+    return realFile === root || realFile.startsWith(prefix);
+  });
+
+  if (!isAllowed) {
+    return { ok: false, status: 403, error: 'PATH_NOT_ALLOWED' };
+  }
+
+  const etag = `"${stat.size.toString(16)}-${Math.round(stat.mtimeMs).toString(16)}"`;
+  return { ok: true, realFile, stat, mimeType: realMime, etag };
+}
 
 function constantTimeEquals(a, b) {
   const bufA = Buffer.from(String(a || ''), 'utf8');
@@ -156,7 +245,7 @@ function createRemoteServer({
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, X-Remote-Token, X-Remote-Username, X-Remote-Check-Unique, X-Remote-Refresh-Quota'
+      'Content-Type, Authorization, X-Remote-Token, X-Remote-Username, X-Remote-Check-Unique, X-Remote-Refresh-Quota, If-None-Match'
     );
 
     if (req.method === 'OPTIONS') {
@@ -173,7 +262,7 @@ function createRemoteServer({
       sendJson(res, 200, {
         ok: true,
         service: 'cyber-pantheon-remote',
-        version: '1.2.0',
+        version: '1.3.0',
         wsClients: activeClients.size,
       });
       return;
@@ -234,6 +323,44 @@ function createRemoteServer({
         ...store.getStatus(),
         connectedClients: activeClients.size,
       });
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/media') {
+      const requestedPath = parsedUrl.searchParams.get('path') || '';
+      const allowedRoots =
+        typeof store.getAllowedMediaRoots === 'function'
+          ? store.getAllowedMediaRoots()
+          : [store.brainDir || path.join(os.homedir(), '.gemini', 'antigravity', 'brain')];
+      const check = resolveSafeMediaFile(requestedPath, allowedRoots);
+      if (!check.ok) {
+        sendJson(res, check.status, { ok: false, error: check.error });
+        return;
+      }
+
+      const ifNoneMatch = String(req.headers['if-none-match'] || '').trim();
+      if (ifNoneMatch && (ifNoneMatch === check.etag || ifNoneMatch === `W/${check.etag}`)) {
+        res.writeHead(304, {
+          ETag: check.etag,
+          'Cache-Control': 'private, max-age=86400',
+        });
+        res.end();
+        return;
+      }
+
+      try {
+        const buf = fs.readFileSync(check.realFile);
+        res.writeHead(200, {
+          'Content-Type': check.mimeType,
+          'Content-Length': String(buf.length),
+          ETag: check.etag,
+          'Cache-Control': 'private, max-age=86400',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(buf);
+      } catch {
+        sendJson(res, 404, { ok: false, error: 'FILE_NOT_FOUND' });
+      }
       return;
     }
 
@@ -524,4 +651,5 @@ function createRemoteServer({
 module.exports = {
   createRemoteServer,
   sanitizeFilename,
+  resolveSafeMediaFile,
 };

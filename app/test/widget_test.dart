@@ -1,8 +1,23 @@
+import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:cyber_pantheon_remote_app/main.dart';
 import 'package:cyber_pantheon_remote_app/models/remote_models.dart';
+import 'package:cyber_pantheon_remote_app/services/image_cache_service.dart';
+import 'package:cyber_pantheon_remote_app/services/remote_api.dart';
+import 'package:cyber_pantheon_remote_app/widgets/image_preview_widgets.dart';
 import 'package:cyber_pantheon_remote_app/widgets/live_quota_card.dart';
+
+// Valid minimal 1x1 transparent PNG
+final Uint8List _samplePngBytes = Uint8List.fromList(<int>[
+  0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+  0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+  0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+  0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+  0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+  0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+]);
 
 void main() {
   test('ServerConfig resolves LAN IP, DDNS, and username query cleanly', () {
@@ -207,5 +222,133 @@ void main() {
   testWidgets('CyberPantheonRemoteApp renders cleanly', (tester) async {
     await tester.pumpWidget(const CyberPantheonRemoteApp());
     expect(find.byType(CyberPantheonRemoteApp), findsOneWidget);
+  });
+
+  test('extractImageRefsFromText parses Markdown links, images, and bare paths uniquely', () {
+    const sample =
+        'Check [hero.png](file:///media/proj/hero.png#L1), ![render](/media/proj/render.webp), '
+        'and uploaded /home/user/.user_uploaded/snap_01.jpg plus duplicate /media/proj/hero.png '
+        'and non-image /etc/hosts.';
+    final refs = extractImageRefsFromText(sample);
+    expect(refs.map((e) => e.path).toList(), [
+      '/media/proj/hero.png',
+      '/media/proj/render.webp',
+      '/home/user/.user_uploaded/snap_01.jpg',
+    ]);
+    expect(refs.first.name, 'hero.png');
+
+    final msg = ConversationMessage.fromJson({
+      'role': 'assistant',
+      'text': 'See /media/proj/render.webp',
+      'images': [
+        {'path': '/media/proj/extra.gif', 'name': 'extra.gif'},
+      ],
+    });
+    expect(msg.images.map((e) => e.path).toList(), [
+      '/media/proj/extra.gif',
+      '/media/proj/render.webp',
+    ]);
+  });
+
+  test('ImageCacheService caches to memory + disk, prunes over budget, and clears cleanly', () async {
+    final tmpDir = Directory.systemTemp.createTempSync('cp_img_cache_test_');
+    try {
+      var fetchCalls = 0;
+      Future<MediaFetchResult> fakeFetch(String absPath, {String? ifNoneMatch}) async {
+        fetchCalls++;
+        if (ifNoneMatch == '"etag-1"') {
+          return const MediaFetchResult(notModified: true, etag: '"etag-1"');
+        }
+        return MediaFetchResult(bytes: _samplePngBytes, etag: '"etag-1"');
+      }
+
+      final cache1 = ImageCacheService(
+        overrideCacheDir: tmpDir,
+        maxMemoryEntries: 4,
+        maxDiskBytes: 120,
+      );
+
+      // 1. Cold fetch hits network
+      final r1 = await cache1.loadImage('/media/a.png', fakeFetch);
+      expect(r1.fromCache, isFalse);
+      expect(fetchCalls, 1);
+
+      // 2. Warm memory hit skips network
+      final r2 = await cache1.loadImage('/media/a.png', fakeFetch);
+      expect(r2.fromCache, isTrue);
+      expect(fetchCalls, 1);
+
+      // 3. New cache instance hits disk without network call
+      final cache2 = ImageCacheService(
+        overrideCacheDir: tmpDir,
+        maxMemoryEntries: 4,
+        maxDiskBytes: 120,
+      );
+      final r3 = await cache2.loadImage('/media/a.png', fakeFetch);
+      expect(r3.fromCache, isTrue);
+      expect(fetchCalls, 1);
+
+      // 4. Force refresh uses If-None-Match -> 304 preserves cached bytes
+      final r4 = await cache2.loadImage('/media/a.png', fakeFetch, forceRefresh: true);
+      expect(r4.fromCache, isTrue);
+      expect(fetchCalls, 2);
+
+      // 5. Budget pruning triggers when adding a second file over 120-byte limit
+      await cache2.loadImage('/media/b.png', (p, {ifNoneMatch}) async {
+        return MediaFetchResult(bytes: _samplePngBytes, etag: '"etag-2"');
+      });
+      final statsAfterPrune = await cache2.getCacheStats();
+      expect(statsAfterPrune.totalBytes, lessThanOrEqualTo(120));
+
+      // 6. Clear cache wipes disk + memory
+      await cache2.clearCache();
+      final cleared = await cache2.getCacheStats();
+      expect(cleared.fileCount, 0);
+      expect(cleared.totalBytes, 0);
+    } finally {
+      tmpDir.deleteSync(recursive: true);
+    }
+  });
+
+  testWidgets('InlineImageStrip opens fullscreen InteractiveViewer lightbox modal', (tester) async {
+    final cache = ImageCacheService(enableDiskCache: false);
+    const images = [
+      ImageAttachmentRef(path: '/media/one.png', name: 'one.png'),
+      ImageAttachmentRef(path: '/media/two.png', name: 'two.png'),
+    ];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(),
+        home: Scaffold(
+          body: InlineImageStrip(
+            images: images,
+            cacheService: cache,
+            fetcher: (p, {ifNoneMatch}) async => MediaFetchResult(
+              bytes: _samplePngBytes,
+              etag: '"e1"',
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.pumpAndSettle();
+    expect(find.text('one.png'), findsOneWidget);
+    expect(find.text('two.png'), findsOneWidget);
+
+    // Tap first thumbnail -> opens fullscreen Lightbox Modal (second load hits memory cache)
+    await tester.tap(find.text('one.png'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ImageLightboxDialog), findsOneWidget);
+    expect(find.byType(InteractiveViewer), findsOneWidget);
+    expect(find.text('1 / 2'), findsOneWidget);
+    expect(find.text('Cached'), findsWidgets);
+
+    // Close modal via close icon
+    await tester.tap(find.byIcon(Icons.close_rounded));
+    await tester.pumpAndSettle();
+    expect(find.byType(ImageLightboxDialog), findsNothing);
   });
 }

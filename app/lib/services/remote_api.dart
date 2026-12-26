@@ -1,7 +1,20 @@
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:web_socket_channel/web_socket_channel.dart';
 import '../models/remote_models.dart';
+
+class MediaFetchResult {
+  final Uint8List? bytes;
+  final String? etag;
+  final bool notModified;
+
+  const MediaFetchResult({
+    this.bytes,
+    this.etag,
+    this.notModified = false,
+  });
+}
 
 class RemoteApiException implements Exception {
   final String code;
@@ -168,6 +181,54 @@ class RemoteApiClient {
       );
     }
     return jsonDecode(resp.body) as Map<String, dynamic>;
+  }
+
+  Future<MediaFetchResult> fetchMediaBytes(
+    String absPath, {
+    String? ifNoneMatch,
+  }) async {
+    final uri = Uri.parse(
+      '${config.resolvedHttpBase}/api/media?path=${Uri.encodeQueryComponent(absPath)}',
+    );
+    final headers = <String, String>{
+      ..._headers(),
+      if (ifNoneMatch != null && ifNoneMatch.isNotEmpty)
+        'If-None-Match': ifNoneMatch,
+    };
+    final resp = await http
+        .get(uri, headers: headers)
+        .timeout(const Duration(seconds: 20));
+    if (resp.statusCode == 304) {
+      return MediaFetchResult(
+        notModified: true,
+        etag: resp.headers['etag'] ?? ifNoneMatch,
+      );
+    }
+    if (resp.statusCode == 403) {
+      throw const RemoteApiException(
+        'MEDIA_FORBIDDEN',
+        '圖片不在允許存取的資料夾範圍內 (403)',
+        statusCode: 403,
+      );
+    }
+    if (resp.statusCode == 404) {
+      throw const RemoteApiException(
+        'MEDIA_NOT_FOUND',
+        '找不到該圖片檔案 (404)',
+        statusCode: 404,
+      );
+    }
+    if (resp.statusCode != 200) {
+      throw RemoteApiException(
+        'MEDIA_HTTP_${resp.statusCode}',
+        '無法載入圖片 (HTTP ${resp.statusCode})',
+        statusCode: resp.statusCode,
+      );
+    }
+    return MediaFetchResult(
+      bytes: resp.bodyBytes,
+      etag: resp.headers['etag'],
+    );
   }
 
   WebSocketChannel connectWebSocket() {

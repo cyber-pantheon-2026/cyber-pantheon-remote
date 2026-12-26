@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import '../models/remote_models.dart';
+import '../services/image_cache_service.dart';
 import '../services/remote_api.dart';
 import '../widgets/live_quota_card.dart';
 import 'connect_screen.dart';
@@ -166,6 +167,40 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
+  Future<void> _showClearCacheSheet() async {
+    final stats = await ImageCacheService.instance.getCacheStats();
+    if (!mounted) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1C1429),
+        title: const Text('清除圖片快取'),
+        content: Text(
+          '目前手機本機快取共 ${stats.fileCount} 張圖片（${formatBytes(stats.totalBytes)}）。\n確定要清除嗎？',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('清除快取'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      await ImageCacheService.instance.clearCache();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('已清除圖片快取（釋放 ${formatBytes(stats.totalBytes)}）'),
+        ),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final status = _status;
@@ -215,10 +250,38 @@ class _DashboardScreenState extends State<DashboardScreen> {
             icon: const Icon(Icons.refresh),
             onPressed: () => _refresh(refreshQuota: true),
           ),
-          IconButton(
-            tooltip: 'Disconnect & Settings',
-            icon: const Icon(Icons.logout_rounded),
-            onPressed: () => _returnToConnect(clearToken: true),
+          PopupMenuButton<String>(
+            tooltip: 'More options',
+            icon: const Icon(Icons.more_vert_rounded),
+            onSelected: (value) {
+              if (value == 'clear_cache') {
+                _showClearCacheSheet();
+              } else if (value == 'disconnect') {
+                _returnToConnect(clearToken: true);
+              }
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(
+                value: 'clear_cache',
+                child: Row(
+                  children: [
+                    Icon(Icons.cleaning_services_outlined, size: 18),
+                    SizedBox(width: 10),
+                    Text('清除圖片快取'),
+                  ],
+                ),
+              ),
+              PopupMenuItem(
+                value: 'disconnect',
+                child: Row(
+                  children: [
+                    Icon(Icons.logout_rounded, size: 18),
+                    SizedBox(width: 10),
+                    Text('Disconnect & Settings'),
+                  ],
+                ),
+              ),
+            ],
           ),
         ],
       ),

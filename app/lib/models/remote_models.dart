@@ -270,24 +270,156 @@ class RemoteStatus {
   }
 }
 
+class ImageAttachmentRef {
+  final String path;
+  final String name;
+
+  const ImageAttachmentRef({
+    required this.path,
+    required this.name,
+  });
+
+  factory ImageAttachmentRef.fromJson(Map<String, dynamic> json) {
+    final p = (json['path'] as String?)?.trim() ?? '';
+    final rawName = (json['name'] as String?)?.trim();
+    return ImageAttachmentRef(
+      path: p,
+      name: (rawName != null && rawName.isNotEmpty) ? rawName : _basenameOf(p),
+    );
+  }
+}
+
+const Set<String> _supportedImageExts = {'.png', '.jpg', '.jpeg', '.webp', '.gif'};
+
+String _basenameOf(String absPath) {
+  final normalized = absPath.replaceAll('\\', '/');
+  final idx = normalized.lastIndexOf('/');
+  return idx >= 0 && idx + 1 < normalized.length
+      ? normalized.substring(idx + 1)
+      : normalized;
+}
+
+/// Normalizes a candidate image path (supports file:// URLs, #L fragments, percent-encoding).
+/// Returns null if it is not a supported absolute image path.
+String? normalizeImagePathCandidate(String raw) {
+  var cleaned = raw.trim();
+  if (cleaned.isEmpty) return null;
+  cleaned = cleaned.replaceFirst(RegExp(r'^[<"`\x27]+'), '');
+  cleaned = cleaned.replaceFirst(RegExp(r'[>"`\x27.,;:!?)\]}]+$'), '');
+  if (cleaned.startsWith('file://')) {
+    final uri = Uri.tryParse(cleaned);
+    if (uri != null && uri.path.isNotEmpty) {
+      cleaned = Uri.decodeFull(uri.path);
+    } else {
+      cleaned = cleaned.replaceFirst(RegExp(r'^file://'), '');
+    }
+  }
+  cleaned = cleaned.replaceFirst(RegExp(r'[?#].*$'), '');
+  try {
+    cleaned = Uri.decodeFull(cleaned);
+  } catch (_) {
+    // Keep raw path if percent decoding fails.
+  }
+  if (!cleaned.startsWith('/')) return null;
+  final dotIdx = cleaned.lastIndexOf('.');
+  if (dotIdx < 0) return null;
+  final ext = cleaned.substring(dotIdx).toLowerCase();
+  if (!_supportedImageExts.contains(ext)) return null;
+  return cleaned;
+}
+
+/// Extracts unique image references from message text supporting:
+/// 1. Markdown links: `[foo.png](file:///abs/path/to/foo.png)`
+/// 2. Markdown images: `![alt](/abs/path/to/foo.png)`
+/// 3. Bare absolute paths: `/home/.../media_123.jpg` or `file:///media/.../foo.webp`
+List<ImageAttachmentRef> extractImageRefsFromText(String text) {
+  if (text.trim().isEmpty) return const [];
+  final seen = <String>{};
+  final refs = <ImageAttachmentRef>[];
+
+  void addCandidate(String rawPath, [String label = '']) {
+    final absPath = normalizeImagePathCandidate(rawPath);
+    if (absPath == null || !seen.add(absPath)) return;
+    final cleanLabel = label.trim();
+    refs.add(
+      ImageAttachmentRef(
+        path: absPath,
+        name: cleanLabel.isNotEmpty ? cleanLabel : _basenameOf(absPath),
+      ),
+    );
+  }
+
+  final mdRegex = RegExp(r'!?\[([^\]]*)\]\(([^)\s]+)\)');
+  for (final match in mdRegex.allMatches(text)) {
+    addCandidate(match.group(2) ?? '', match.group(1) ?? '');
+  }
+
+  final pathRegex = RegExp(
+    r'(?:file:///[^\s"`\x27<>()\[\]]+|/[^\s"`\x27<>()\[\]]+\.(?:png|jpe?g|webp|gif)(?:[?#][^\s"`\x27<>()\[\]]*)?)',
+    caseSensitive: false,
+  );
+  for (final match in pathRegex.allMatches(text)) {
+    addCandidate(match.group(0) ?? '');
+  }
+
+  return refs;
+}
+
 class ConversationMessage {
   final String role;
   final String text;
   final String? timestamp;
+  final List<ImageAttachmentRef> images;
 
   const ConversationMessage({
     required this.role,
     required this.text,
     this.timestamp,
+    this.images = const [],
   });
 
   factory ConversationMessage.fromJson(Map<String, dynamic> json) {
+    final text = (json['text'] as String?) ?? '';
+    final merged = <ImageAttachmentRef>[];
+    final seen = <String>{};
+
+    final rawImages = json['images'];
+    if (rawImages is List) {
+      for (final item in rawImages) {
+        if (item is Map<String, dynamic>) {
+          final parsed = ImageAttachmentRef.fromJson(item);
+          final normalized = normalizeImagePathCandidate(parsed.path);
+          if (normalized != null && seen.add(normalized)) {
+            merged.add(ImageAttachmentRef(path: normalized, name: parsed.name));
+          }
+        }
+      }
+    }
+
+    for (final ref in extractImageRefsFromText(text)) {
+      if (seen.add(ref.path)) {
+        merged.add(ref);
+      }
+    }
+
     return ConversationMessage(
       role: (json['role'] as String?) ?? 'event',
-      text: (json['text'] as String?) ?? '',
+      text: text,
       timestamp: json['timestamp'] as String?,
+      images: merged,
     );
   }
+}
+
+String formatBytes(int bytes) {
+  if (bytes <= 0) return '0 B';
+  if (bytes >= 1024 * 1024) {
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+  if (bytes >= 1024) {
+    return '${(bytes / 1024).toStringAsFixed(1)} KB';
+  }
+  return '$bytes B';
 }
 
 String formatTokens(int n) {

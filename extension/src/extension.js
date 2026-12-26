@@ -50,7 +50,10 @@ async function startServer() {
   currentPort = Number(cfg.get('port') || 48731);
   currentHost = String(cfg.get('host') || '0.0.0.0');
   const token = await ensureToken();
-  const store = createAntigravityStore();
+  const store = createAntigravityStore({
+    getAllowedMediaRoots: () =>
+      (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath),
+  });
   serverInstance = createRemoteServer({
     store,
     token,

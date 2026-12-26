@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/remote_models.dart';
+import '../services/image_cache_service.dart';
 import '../services/remote_api.dart';
 import 'dashboard_screen.dart';
 
@@ -28,6 +29,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
   bool _obscureToken = true;
   bool _connecting = false;
   String? _error;
+  ImageCacheStats _cacheStats = const ImageCacheStats(fileCount: 0, totalBytes: 0);
 
   @override
   void initState() {
@@ -46,6 +48,25 @@ class _ConnectScreenState extends State<ConnectScreen> {
     );
     _error = widget.noticeBanner;
     _loadSavedDefaults();
+    _refreshCacheStats();
+  }
+
+  Future<void> _refreshCacheStats() async {
+    final stats = await ImageCacheService.instance.getCacheStats();
+    if (!mounted) return;
+    setState(() => _cacheStats = stats);
+  }
+
+  Future<void> _clearImageCache() async {
+    final prevBytes = _cacheStats.totalBytes;
+    await ImageCacheService.instance.clearCache();
+    await _refreshCacheStats();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('已清除圖片快取（釋放 ${formatBytes(prevBytes)}）'),
+      ),
+    );
   }
 
   Future<void> _loadSavedDefaults() async {
@@ -386,6 +407,20 @@ class _ConnectScreenState extends State<ConnectScreen> {
                             label: Text(_connecting ? 'Connecting...' : 'Connect'),
                           ),
                         ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Center(
+                    child: TextButton.icon(
+                      onPressed: _clearImageCache,
+                      icon: const Icon(Icons.cleaning_services_outlined, size: 15),
+                      label: Text(
+                        '清除圖片快取 (${formatBytes(_cacheStats.totalBytes)})',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Colors.white.withValues(alpha: 0.7),
+                        ),
                       ),
                     ),
                   ),

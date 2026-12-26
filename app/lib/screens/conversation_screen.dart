@@ -5,6 +5,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../models/remote_models.dart';
 import '../services/remote_api.dart';
+import '../widgets/image_preview_widgets.dart';
 
 class ConversationScreen extends StatefulWidget {
   final ServerConfig config;
@@ -245,6 +246,19 @@ class _ConversationScreenState extends State<ConversationScreen> {
             allConversations: widget.allConversations,
           ),
         ),
+      );
+      return;
+    }
+
+    // Open local file:// or absolute image paths directly in the fullscreen lightbox modal
+    final imgPath = normalizeImagePathCandidate(cleanHref);
+    if (imgPath != null) {
+      if (!mounted) return;
+      final label = text.trim().isNotEmpty ? text.trim() : imgPath.split('/').last;
+      await showImageLightboxModal(
+        context,
+        images: [ImageAttachmentRef(path: imgPath, name: label)],
+        fetcher: _api.fetchMediaBytes,
       );
       return;
     }
@@ -512,6 +526,11 @@ class _ConversationScreenState extends State<ConversationScreen> {
               styleSheet: mdStyle,
               onTapLink: _handleLinkTap,
             ),
+            if (msg.images.isNotEmpty)
+              InlineImageStrip(
+                images: msg.images,
+                fetcher: _api.fetchMediaBytes,
+              ),
           ],
         ),
       ),

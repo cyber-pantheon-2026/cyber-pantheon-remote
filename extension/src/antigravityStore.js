@@ -8,7 +8,66 @@ const { execFile, execFileSync } = require('node:child_process');
 const LIVE_ACTIVITY_WINDOW_MS = 10_000;
 const DEFAULT_QUOTA_TTL_MS = 60_000;
 const QUOTA_EXEC_TIMEOUT_MS = 8_000;
+const ALLOWED_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
 const usageCache = new Map();
+
+function normalizeImagePathCandidate(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  let cleaned = raw.trim();
+  // Strip wrapping angle brackets, quotes, or trailing punctuation
+  cleaned = cleaned.replace(/^[<"'`]+/, '').replace(/[>"'`.,;:!?)}\]]+$/, '');
+  if (cleaned.startsWith('file://')) {
+    try {
+      const u = new URL(cleaned);
+      cleaned = decodeURIComponent(u.pathname);
+    } catch {
+      cleaned = cleaned.replace(/^file:\/\//, '');
+    }
+  }
+  // Drop #L10 or ?query suffix
+  cleaned = cleaned.replace(/[?#].*$/, '');
+  try {
+    cleaned = decodeURIComponent(cleaned);
+  } catch {
+    // Keep as-is if invalid percent-encoding
+  }
+  if (!cleaned.startsWith('/')) return null;
+  const ext = path.extname(cleaned).toLowerCase();
+  if (!ALLOWED_IMAGE_EXTS.has(ext)) return null;
+  return cleaned;
+}
+
+function extractImageRefsFromText(text) {
+  if (!text || typeof text !== 'string') return [];
+  const seen = new Set();
+  const refs = [];
+
+  const addCandidate = (rawPath, label = '') => {
+    const absPath = normalizeImagePathCandidate(rawPath);
+    if (!absPath || seen.has(absPath)) return;
+    seen.add(absPath);
+    const cleanLabel = String(label || '').trim();
+    refs.push({
+      path: absPath,
+      name: cleanLabel || path.basename(absPath),
+    });
+  };
+
+  // 1. Markdown images: ![alt](path) and Markdown links: [label](file:///path) or [label](/abs/path)
+  const mdRegex = /!?\[([^\]]*)\]\(([^)\s]+)\)/g;
+  let m;
+  while ((m = mdRegex.exec(text)) !== null) {
+    addCandidate(m[2], m[1]);
+  }
+
+  // 2. Explicit file:// URLs or bare absolute image paths (e.g. /home/.../foo.png, /media/.../bar.webp)
+  const pathRegex = /(?:file:\/\/\/[^\s"'`<>()[\]]+|\/[^\s"'`<>()[\]]+\.(?:png|jpe?g|webp|gif)(?:[?#][^\s"'`<>()[\]]*)?)/gi;
+  while ((m = pathRegex.exec(text)) !== null) {
+    addCandidate(m[0]);
+  }
+
+  return refs;
+}
 
 function clampFraction(val) {
   const num = Number(val);
@@ -411,11 +470,13 @@ function readRecentMessages(cid, brainDir, limit = 20) {
       try {
         const obj = JSON.parse(lines[i]);
         const role = obj.role || obj.type || obj.sender || 'event';
-        const text = extractMessageText(obj);
-        if (!text) continue;
+        const fullText = extractMessageText(obj);
+        if (!fullText) continue;
+        const images = extractImageRefsFromText(fullText);
         messages.push({
           role: String(role),
-          text: text.length > 600 ? `${text.slice(0, 600)}…` : text,
+          text: fullText.length > 2400 ? `${fullText.slice(0, 2400)}…` : fullText,
+          images,
           timestamp: obj.timestamp || obj.created_at || null,
           model: obj.model || null,
         });
@@ -639,6 +700,56 @@ function createAntigravityStore(overrides = {}) {
     return { ok: true, status: 200, conversationId: cid, delivered: true };
   }
 
+  function getAllowedMediaRoots() {
+    const roots = new Set();
+    if (paths.brainDir) roots.add(paths.brainDir);
+    if (Array.isArray(overrides.allowedMediaRoots)) {
+      for (const r of overrides.allowedMediaRoots) {
+        if (typeof r === 'string' && r.trim()) roots.add(r.trim());
+      }
+    }
+    if (typeof overrides.getAllowedMediaRoots === 'function') {
+      try {
+        const dyn = overrides.getAllowedMediaRoots();
+        if (Array.isArray(dyn)) {
+          for (const r of dyn) {
+            if (typeof r === 'string' && r.trim()) roots.add(r.trim());
+          }
+        }
+      } catch {
+        // Ignore dynamic root provider errors
+      }
+    }
+    // Also allow workspace roots present in known Antigravity conversations
+    try {
+      const rows = querySummariesRows(paths.dbPath);
+      for (const r of rows) {
+        if (!r.workspace_uris) continue;
+        try {
+          const parsed = JSON.parse(r.workspace_uris);
+          const list = Array.isArray(parsed) ? parsed : [parsed];
+          for (const u of list) {
+            if (typeof u !== 'string' || !u.trim()) continue;
+            let p = u.trim();
+            if (p.startsWith('file://')) {
+              try {
+                p = decodeURIComponent(new URL(p).pathname);
+              } catch {
+                p = p.replace(/^file:\/\//, '');
+              }
+            }
+            if (p.startsWith('/')) roots.add(p);
+          }
+        } catch {
+          // Ignore malformed workspace_uris
+        }
+      }
+    } catch {
+      // Ignore DB read issues
+    }
+    return Array.from(roots);
+  }
+
   return {
     brainDir: paths.brainDir,
     getStatus,
@@ -646,6 +757,7 @@ function createAntigravityStore(overrides = {}) {
     sendConversationMessage,
     refreshQuota,
     hasFreshQuota,
+    getAllowedMediaRoots,
   };
 }
 
@@ -654,4 +766,5 @@ module.exports = {
   resolveDataPaths,
   parseAgyUsagePayload,
   resolveAgyBinary,
+  extractImageRefsFromText,
 };
