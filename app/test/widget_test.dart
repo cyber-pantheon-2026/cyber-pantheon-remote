@@ -25,7 +25,7 @@ void main() {
     expect(ddns.resolvedHttpBase, 'http://home.ddns.example:54321');
     expect(
       ddns.resolvedWsUrl,
-      'ws://home.ddns.example:54321/ws?token=abc%2B123&username=Elly%20Phone',
+      'ws://home.ddns.example:54321/ws?token=abc%2B123&username=Elly+Phone',
     );
   });
 
