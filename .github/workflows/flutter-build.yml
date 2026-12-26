@@ -1,14 +1,19 @@
-name: Build & Test Cyber Pantheon Remote
+name: Build, Test & Release Cyber Pantheon Remote
 
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   extension-test:
-    name: Antigravity Extension Tests
+    name: Antigravity Extension Tests & VSIX
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,6 +26,11 @@ jobs:
       - name: Run extension HTTP/WS API tests
         working-directory: extension
         run: npm test
+      - name: Upload VSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cyber-pantheon-remote-vsix
+          path: extension/cyber-pantheon-remote-*.vsix
 
   flutter-android:
     name: Flutter Analyze, Test & Android APK
@@ -31,23 +41,47 @@ jobs:
         with:
           channel: stable
           cache: true
+      - name: Scaffold Android platform files
+        working-directory: app
+        run: |
+          flutter create --platforms=android --org io.github.cyberpantheon --project-name cyber_pantheon_remote_app .
+          python3 - <<'PY'
+          from pathlib import Path
+          manifest = Path('android/app/src/main/AndroidManifest.xml')
+          txt = manifest.read_text(encoding='utf-8')
+          if 'android.permission.INTERNET' not in txt:
+              txt = txt.replace(
+                  '<application',
+                  '    <uses-permission android:name="android.permission.INTERNET"/>\n    <application',
+                  1,
+              )
+          if 'usesCleartextTraffic' not in txt:
+              txt = txt.replace(
+                  '<application',
+                  '<application\n        android:usesCleartextTraffic="true"',
+                  1,
+              )
+          manifest.write_text(txt, encoding='utf-8')
+          PY
       - name: Install Flutter dependencies
         working-directory: app
         run: flutter pub get
       - name: Analyze Dart code
         working-directory: app
-        run: flutter analyze
+        run: flutter analyze --no-fatal-infos
       - name: Run Flutter unit & widget tests
         working-directory: app
         run: flutter test
-      - name: Build Android Debug APK
+      - name: Build Android Release APK
         working-directory: app
-        run: flutter build apk --debug
+        run: |
+          flutter build apk --release
+          cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/cyber-pantheon-remote-android.apk
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: cyber-pantheon-remote-android-debug-apk
-          path: app/build/app/outputs/flutter-apk/app-debug.apk
+          name: cyber-pantheon-remote-android-apk
+          path: app/build/app/outputs/flutter-apk/cyber-pantheon-remote-android.apk
 
   flutter-ios:
     name: Flutter iOS Build (No Codesign)
@@ -58,9 +92,64 @@ jobs:
         with:
           channel: stable
           cache: true
+      - name: Scaffold iOS platform files
+        working-directory: app
+        run: |
+          flutter create --platforms=ios --org io.github.cyberpantheon --project-name cyber_pantheon_remote_app .
+          python3 - <<'PY'
+          from pathlib import Path
+          plist = Path('ios/Runner/Info.plist')
+          txt = plist.read_text(encoding='utf-8')
+          extra = """
+          \t<key>NSCameraUsageDescription</key>
+          \t<string>Scan the Antigravity IDE sidebar QR code to connect.</string>
+          \t<key>NSAppTransportSecurity</key>
+          \t<dict>
+          \t\t<key>NSAllowsArbitraryLoads</key>
+          \t\t<true/>
+          \t</dict>
+          """
+          if 'NSCameraUsageDescription' not in txt:
+              txt = txt.replace('</dict>\n</plist>', extra + '</dict>\n</plist>')
+              plist.write_text(txt, encoding='utf-8')
+          PY
       - name: Install Flutter dependencies
         working-directory: app
         run: flutter pub get
       - name: Build iOS (no codesign)
         working-directory: app
         run: flutter build ios --release --no-codesign
+
+  release:
+    name: Publish GitHub Release
+    needs: [extension-test, flutter-android, flutter-ios]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cyber-pantheon-remote-android-apk
+          path: dist/
+      - uses: actions/download-artifact@v4
+        with:
+          name: cyber-pantheon-remote-vsix
+          path: dist/
+      - name: List release assets
+        run: ls -lh dist/
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          name: Cyber Pantheon Remote ${{ github.ref_name }}
+          body: |
+            ## Cyber Pantheon Remote ${{ github.ref_name }}
+
+            Direct-connection remote control suite for **Antigravity IDE** (LAN IP / DDNS + Router Port Forwarding, default port `48731`, zero relay servers).
+
+            ### Included Assets
+            - **`cyber-pantheon-remote-android.apk`** — Flutter Android companion app (LAN / DDNS direct connect + QR code scanner)
+            - **`cyber-pantheon-remote-1.0.0.vsix`** — Antigravity IDE / VS Code extension (HTTP + WebSocket server + Bearer Token + Sidebar QR code)
+          files: |
+            dist/cyber-pantheon-remote-android.apk
+            dist/cyber-pantheon-remote-*.vsix

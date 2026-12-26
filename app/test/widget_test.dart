@@ -1,9 +1,9 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:cyber_pantheon_remote/main.dart';
-import 'package:cyber_pantheon_remote/models/remote_models.dart';
+import 'package:cyber_pantheon_remote_app/main.dart';
+import 'package:cyber_pantheon_remote_app/models/remote_models.dart';
 
 void main() {
-  test('ServerConfig resolves LAN and Cloudflare HTTPS Tunnel URLs cleanly', () {
+  test('ServerConfig resolves LAN IP and DDNS / Router Port-Forwarded URLs cleanly', () {
     const lan = ServerConfig(
       baseUrl: 'http://192.168.0.133',
       port: 48731,
@@ -12,15 +12,15 @@ void main() {
     expect(lan.resolvedHttpBase, 'http://192.168.0.133:48731');
     expect(lan.resolvedWsUrl, 'ws://192.168.0.133:48731/ws?token=secret-token');
 
-    const tunnel = ServerConfig(
-      baseUrl: 'https://remote.cyber-pantheon.example/',
+    const ddns = ServerConfig(
+      baseUrl: 'http://home.ddns.example:54321/',
       port: 48731,
       token: 'abc+123',
     );
-    expect(tunnel.resolvedHttpBase, 'https://remote.cyber-pantheon.example');
+    expect(ddns.resolvedHttpBase, 'http://home.ddns.example:54321');
     expect(
-      tunnel.resolvedWsUrl,
-      'wss://remote.cyber-pantheon.example/ws?token=abc%2B123',
+      ddns.resolvedWsUrl,
+      'ws://home.ddns.example:54321/ws?token=abc%2B123',
     );
   });
 

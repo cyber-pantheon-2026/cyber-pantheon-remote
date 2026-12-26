@@ -61,7 +61,7 @@ function createRemoteServer({ store, token, host = '0.0.0.0', port = 48731, poll
   let pollTimer = null;
 
   const httpServer = http.createServer(async (req, res) => {
-    // CORS headers for Flutter Web / Cloudflare Tunnel clients
+    // CORS headers for direct LAN / DDNS mobile & web clients
     res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Remote-Token');

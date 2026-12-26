@@ -1,14 +1,20 @@
 # Cyber Pantheon Remote
 
-Remote monitoring and control suite for **Antigravity IDE**, built as two paired products:
+Direct-connection remote monitoring and control suite for **Antigravity IDE**, built as two paired products — **zero relay servers, zero cloud intermediaries**:
 
 1. **`extension/` — Antigravity IDE Extension** *(Pure VS Code / Antigravity IDE Extension — NOT an MCP Plugin)*
-   - Embedded lightweight HTTP + WebSocket server (configurable port, default **`48731`**).
+   - Embedded lightweight HTTP + WebSocket server on a customizable non-standard port (default **`48731`**).
    - Auto-generated Bearer Access Token with one-click copy, rotate, start/stop, and a live **Sidebar SVG QR Code**.
    - Reads local Antigravity conversation state & token telemetry (`conversation_summaries.db` + `transcript.jsonl`) using Node 22 built-in `node:sqlite` (with `sqlite3` CLI fallback — zero native C++ addons).
 2. **`app/` — Flutter Cross-Platform Mobile App (iOS / Android)**
-   - Dark Cyber Pantheon UI with LAN IP or HTTPS Cloudflare Tunnel URL, Port (`48731`), Bearer Token input, and **QR Code Scanner** (`mobile_scanner`).
+   - Dark Cyber Pantheon UI with LAN IP or DDNS / Public IP, custom Port (`48731`), Bearer Token input, and **QR Code Scanner** (`mobile_scanner`).
    - Live WebSocket dashboard for workspace/conversation status, token & cache telemetry, transcript viewer, and remote command dispatch.
+
+---
+
+## Downloads
+
+Download the latest prebuilt **Android APK** (`cyber-pantheon-remote-android.apk`) and **Antigravity IDE Extension** (`cyber-pantheon-remote-*.vsix`) directly from **[GitHub Releases](https://github.com/cyber-pantheon-2026/cyber-pantheon-remote/releases/latest)**.
 
 ---
 
@@ -16,7 +22,7 @@ Remote monitoring and control suite for **Antigravity IDE**, built as two paired
 
 ### 1. Install the Antigravity IDE Extension (`.vsix`)
 
-Pre-packaged VSIX is included at `extension/cyber-pantheon-remote-1.0.0.vsix`:
+Pre-packaged VSIX is included at `extension/cyber-pantheon-remote-1.0.0.vsix` (and attached to GitHub Releases):
 
 ```bash
 # Install into Antigravity / VS Code
@@ -32,7 +38,7 @@ npm test
 npx @vscode/vsce package
 ```
 
-Open the **Cyber Pantheon Remote** sidebar view in Antigravity IDE to view your server status, port (`48731`), Bearer Token, and scannable QR code.
+Open the **Cyber Pantheon Remote** sidebar view in Antigravity IDE to view your server status, custom port (default `48731`), Bearer Token, and scannable QR code.
 
 ### 2. HTTP & WebSocket API
 
@@ -44,29 +50,20 @@ Open the **Cyber Pantheon Remote** sidebar view in Antigravity IDE to view your 
 | `POST` | `/api/conversations/:id/send` | `Bearer <token>` | Dispatch a remote prompt (`{ "prompt": "..." }`) |
 | `WS` | `/ws?token=<token>` | Query token | Real-time status broadcasts |
 
-### 3. External Mobile Access via Cloudflare Tunnel (Port `48731`)
+### 3. Direct Connection Setup (LAN IP / Router Port Forwarding & Firewall)
 
-To monitor and control Antigravity from your phone outside your home Wi-Fi without opening router ports:
+Cyber Pantheon Remote connects **directly** from your phone to your PC without relying on any third-party relay server:
 
-1. **Install `cloudflared`** on the host running Antigravity IDE:
-   ```bash
-   # Debian / Ubuntu
-   curl -L https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o /tmp/cloudflared.deb
-   sudo dpkg -i /tmp/cloudflared.deb
-   ```
-2. **Option A — Instant Quick Tunnel (no domain required)**:
-   ```bash
-   cloudflared tunnel --url http://127.0.0.1:48731
-   ```
-   Copy the generated `https://<random>.trycloudflare.com` URL into the Flutter app's **Server URL** field (HTTPS tunnels automatically omit `:48731`) and paste your Bearer Token.
-3. **Option B — Named Tunnel (persistent custom domain)**:
-   ```bash
-   cloudflared tunnel login
-   cloudflared tunnel create cyber-pantheon-remote
-   cloudflared tunnel route dns cyber-pantheon-remote remote.yourdomain.com
-   cloudflared tunnel run --url http://127.0.0.1:48731 cyber-pantheon-remote
-   ```
-   Keep the Antigravity extension bound to `127.0.0.1:48731` so all external traffic is TLS-terminated by Cloudflare and gated by your Bearer Token.
+1. **Same Wi-Fi (LAN Direct)**:
+   - Keep `cyberPantheonRemote.bindHost` set to `0.0.0.0` and choose your preferred port (default **`48731`**).
+   - Allow TCP port `48731` through your host OS firewall (e.g., `sudo ufw allow 48731/tcp` on Linux, or Windows Defender Firewall inbound rule).
+   - Scan the sidebar QR code from the Flutter app (or enter `http://<your-PC-LAN-IP>` + Port `48731` + Bearer Token).
+2. **External Mobile Network (Router Port Forwarding + DDNS)**:
+   - Assign your PC a static LAN IP (DHCP Reservation) in your home router settings.
+   - Add a **Port Forwarding (Virtual Server)** rule on your home router forwarding an external TCP port of your choice (e.g., `48731` or any custom high port) → `<your-PC-LAN-IP>:48731`.
+   - *(Optional)* Enable your router's built-in **DDNS** (e.g., `yourname.asuscomm.com`, DuckDNS, or No-IP) so you don't have to memorize your home public IP.
+   - Set `cyberPantheonRemote.publicUrl` in Antigravity Extension Settings to `http://your-ddns-or-public-ip:48731` so the sidebar QR code automatically encodes your external direct-connect endpoint.
+   - **Security Tips**: Always use a non-standard high port, keep the auto-generated Bearer Token private (rotate anytime from the sidebar), and restrict router firewall rules if your ISP/router supports source filtering.
 
 ### 4. Flutter App Development & CI
 
@@ -78,4 +75,4 @@ flutter test
 flutter run
 ```
 
-GitHub Actions (`.github/workflows/flutter-build.yml`) automatically runs `extension` tests, `flutter analyze`, `flutter test`, Android debug APK builds, and iOS `--no-codesign` builds on every push to `main`.
+GitHub Actions (`.github/workflows/flutter-build.yml`) automatically runs `extension` tests, `flutter analyze`, `flutter test`, Android APK builds, iOS `--no-codesign` builds, and publishes **GitHub Releases** with the APK and `.vsix` attached on version tags (`v*`).

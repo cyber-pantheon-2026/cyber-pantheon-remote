@@ -9,8 +9,8 @@ class ServerConfig {
     required this.token,
   });
 
-  /// Builds normalized HTTP(S) base URL. If [baseUrl] already includes a port
-  /// or uses https:// (e.g. Cloudflare Tunnel), keeps it cleanly without appending :48731.
+  /// Builds normalized HTTP(S) base URL. If [baseUrl] already includes an explicit port
+  /// or uses https:// (e.g. reverse-proxied DDNS), keeps it cleanly without duplicating :48731.
   String get resolvedHttpBase {
     final trimmed = baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
     final uri = Uri.tryParse(trimmed.contains('://') ? trimmed : 'http://$trimmed');

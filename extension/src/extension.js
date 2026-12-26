@@ -155,7 +155,7 @@ class RemoteSidebarProvider {
       <strong>Cyber Pantheon Remote</strong>
       <span class="badge ${isRunning ? 'on' : 'off'}">${isRunning ? 'RUNNING' : 'STOPPED'}</span>
     </div>
-    <p class="muted" style="margin:6px 0 4px;">Endpoint (LAN / Tunnel)</p>
+    <p class="muted" style="margin:6px 0 4px;">Endpoint (LAN / DDNS)</p>
     <div class="mono">${connectUrl}</div>
     <p class="muted" style="margin:8px 0 4px;">Access Token · Connected Phones: <b>${clients}</b></p>
     <div class="mono">${masked}</div>
@@ -169,7 +169,7 @@ class RemoteSidebarProvider {
   <div class="card">
     <strong>Scan with Flutter App</strong>
     <div class="qr">${qrSvg}</div>
-    <div class="muted">Set <code>cyberPantheonRemote.publicUrl</code> in Settings to embed your Cloudflare Tunnel HTTPS URL in this QR code.</div>
+    <div class="muted">Set <code>cyberPantheonRemote.publicUrl</code> in Settings to embed your Router DDNS / public IP:port URL in this QR code.</div>
   </div>
   <script>
     const vscode = acquireVsCodeApi();

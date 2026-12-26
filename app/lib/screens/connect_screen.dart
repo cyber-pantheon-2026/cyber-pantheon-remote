@@ -221,7 +221,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    'Connect to your Antigravity IDE extension via LAN or Cloudflare Tunnel',
+                    'Connect directly to your Antigravity IDE extension via LAN IP or Router Port Forwarding / DDNS',
                     textAlign: TextAlign.center,
                     style: TextStyle(
                       fontSize: 13,
@@ -244,8 +244,8 @@ class _ConnectScreenState extends State<ConnectScreen> {
                           TextField(
                             controller: _urlController,
                             decoration: const InputDecoration(
-                              labelText: 'Server URL (LAN IP or https://tunnel)',
-                              hintText: 'http://192.168.0.133 or https://remote.example.com',
+                              labelText: 'Server URL (LAN IP or DDNS)',
+                              hintText: 'http://192.168.0.133 or http://home.ddns.net',
                               prefixIcon: Icon(Icons.dns_outlined),
                               border: OutlineInputBorder(),
                             ),
@@ -255,7 +255,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
                           TextField(
                             controller: _portController,
                             decoration: const InputDecoration(
-                              labelText: 'Port (ignored for https:// tunnels)',
+                              labelText: 'Port (default 48731 / Router forwarded port)',
                               hintText: '48731',
                               prefixIcon: Icon(Icons.numbers),
                               border: OutlineInputBorder(),
