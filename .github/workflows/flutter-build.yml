@@ -97,6 +97,7 @@ jobs:
         run: |
           flutter create --platforms=ios --org io.github.cyberpantheon --project-name cyber_pantheon_remote_app .
           python3 - <<'PY'
+          import re
           from pathlib import Path
           plist = Path('ios/Runner/Info.plist')
           txt = plist.read_text(encoding='utf-8')
@@ -112,10 +113,42 @@ jobs:
           if 'NSCameraUsageDescription' not in txt:
               txt = txt.replace('</dict>\n</plist>', extra + '</dict>\n</plist>')
               plist.write_text(txt, encoding='utf-8')
+
+          pbx = Path('ios/Runner.xcodeproj/project.pbxproj')
+          pbx_txt = pbx.read_text(encoding='utf-8')
+          pbx_txt = re.sub(r'IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;', 'IPHONEOS_DEPLOYMENT_TARGET = 15.5;', pbx_txt)
+          pbx.write_text(pbx_txt, encoding='utf-8')
+
+          app_fw = Path('ios/Flutter/AppFrameworkInfo.plist')
+          if app_fw.exists():
+              fw_txt = app_fw.read_text(encoding='utf-8')
+              fw_txt = re.sub(r'(<key>MinimumOSVersion</key>\s*<string>)[0-9.]+(</string>)', r'\g<1>15.5\g<2>', fw_txt)
+              app_fw.write_text(fw_txt, encoding='utf-8')
+
+          podfile = Path('ios/Podfile')
+          if podfile.exists():
+              pod_txt = podfile.read_text(encoding='utf-8')
+              pod_txt = re.sub(r"#?\s*platform :ios, '[0-9.]+'", "platform :ios, '15.5'", pod_txt)
+              podfile.write_text(pod_txt, encoding='utf-8')
           PY
       - name: Install Flutter dependencies
         working-directory: app
         run: flutter pub get
+      - name: Ensure Podfile specifies iOS 15.5+
+        working-directory: app
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          podfile = Path('ios/Podfile')
+          if podfile.exists():
+              pod_txt = podfile.read_text(encoding='utf-8')
+              if re.search(r"platform :ios", pod_txt):
+                  pod_txt = re.sub(r"#?\s*platform :ios, '[0-9.]+'", "platform :ios, '15.5'", pod_txt)
+              else:
+                  pod_txt = "platform :ios, '15.5'\n" + pod_txt
+              podfile.write_text(pod_txt, encoding='utf-8')
+          PY
       - name: Build iOS (no codesign)
         working-directory: app
         run: flutter build ios --release --no-codesign
