@@ -49,12 +49,14 @@ jobs:
           from pathlib import Path
           manifest = Path('android/app/src/main/AndroidManifest.xml')
           txt = manifest.read_text(encoding='utf-8')
-          if 'android.permission.INTERNET' not in txt:
-              txt = txt.replace(
-                  '<application',
-                  '    <uses-permission android:name="android.permission.INTERNET"/>\n    <application',
-                  1,
-              )
+          perms = [
+              '    <uses-permission android:name="android.permission.INTERNET"/>',
+              '    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>',
+              '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>',
+          ]
+          inject = '\n'.join(p for p in perms if p not in txt)
+          if inject:
+              txt = txt.replace('<application', inject + '\n    <application', 1)
           if 'usesCleartextTraffic' not in txt:
               txt = txt.replace(
                   '<application',
@@ -104,6 +106,8 @@ jobs:
           extra = """
           \t<key>NSCameraUsageDescription</key>
           \t<string>Scan the Antigravity IDE sidebar QR code to connect.</string>
+          \t<key>NSPhotoLibraryUsageDescription</key>
+          \t<string>Select photos and screenshots to upload to your Antigravity conversation.</string>
           \t<key>NSAppTransportSecurity</key>
           \t<dict>
           \t\t<key>NSAllowsArbitraryLoads</key>
@@ -180,9 +184,16 @@ jobs:
 
             Direct-connection remote control suite for **Antigravity IDE** (LAN IP / DDNS + Router Port Forwarding, default port `48731`, zero relay servers).
 
+            ### What's New in v1.1.0
+            - **Markdown Rendering**: Rich dark-theme Markdown bubbles with code blocks, lists, and clickable `conversation://` links.
+            - **Auto-Scroll to Latest**: Conversations open directly at the latest message and smoothly follow new messages.
+            - **Image & File Upload**: Attach screenshots or files (up to 15 MB) straight from your phone into the conversation's `.user_uploaded/` folder.
+            - **Mandatory Unique Username & Host Kick**: Enforces unique online usernames (`409` / WS `4009`) and adds a live **Connected Clients (N)** panel with one-click **Kick** (`4010`) in the IDE sidebar.
+            - **Pinned & Projects Sidebar Layout**: Mirrors Antigravity desktop with top **Pinned** conversations and collapsible **Projects** folders.
+
             ### Included Assets
-            - **`cyber-pantheon-remote-android.apk`** — Flutter Android companion app (LAN / DDNS direct connect + QR code scanner)
-            - **`cyber-pantheon-remote-1.0.0.vsix`** — Antigravity IDE / VS Code extension (HTTP + WebSocket server + Bearer Token + Sidebar QR code)
+            - **`cyber-pantheon-remote-android.apk`** — Flutter Android companion app
+            - **`cyber-pantheon-remote-1.1.0.vsix`** — Antigravity IDE / VS Code extension
           files: |
             dist/cyber-pantheon-remote-android.apk
             dist/cyber-pantheon-remote-*.vsix

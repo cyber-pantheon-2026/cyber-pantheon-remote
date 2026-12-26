@@ -14,6 +14,15 @@ let currentHost = '0.0.0.0';
 let currentToken = '';
 let sidebarProvider = null;
 
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function detectLanIp() {
   const nets = os.networkInterfaces();
   for (const list of Object.values(nets)) {
@@ -47,6 +56,9 @@ async function startServer() {
     token,
     host: currentHost,
     port: currentPort,
+    onClientsChanged: () => {
+      void sidebarProvider?.refresh();
+    },
   });
   try {
     await serverInstance.start();
@@ -92,6 +104,15 @@ class RemoteSidebarProvider {
       if (msg.cmd === 'start') await startServer();
       if (msg.cmd === 'stop') await stopServer();
       if (msg.cmd === 'regen') await regenerateToken();
+      if (msg.cmd === 'kick' && typeof msg.username === 'string') {
+        const kicked = serverInstance?.kickClient(msg.username);
+        if (kicked) {
+          vscode.window.showInformationMessage(
+            `Cyber Pantheon Remote: Kicked client "${msg.username}".`
+          );
+        }
+        await this.refresh();
+      }
       if (msg.cmd === 'copyToken') {
         await vscode.env.clipboard.writeText(currentToken);
         vscode.window.showInformationMessage('Access token copied to clipboard!');
@@ -128,7 +149,31 @@ class RemoteSidebarProvider {
       qrSvg = '';
     }
     const masked = currentToken ? `${currentToken.slice(0, 6)}••••••${currentToken.slice(-4)}` : '—';
-    const clients = serverInstance ? serverInstance.getClientCount() : 0;
+    const clientList = serverInstance ? serverInstance.getClients() : [];
+
+    const clientsHtml =
+      clientList.length === 0
+        ? '<div class="muted" style="padding:6px 0;">No remote clients connected.</div>'
+        : clientList
+            .map((c) => {
+              const timeStr = c.connectedAt
+                ? new Date(c.connectedAt).toLocaleTimeString([], {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
+                  })
+                : '';
+              const safeUser = escapeHtml(c.username);
+              const encodedUser = encodeURIComponent(c.username);
+              return `<div class="client-row">
+                <div class="client-meta">
+                  <div class="client-name">${safeUser}</div>
+                  <div class="muted">${escapeHtml(c.ip)} · ${escapeHtml(timeStr)}</div>
+                </div>
+                <button class="kick-btn" data-user="${encodedUser}" onclick="kickClient(this)">Kick</button>
+              </div>`;
+            })
+            .join('');
 
     this._view.webview.html = `<!doctype html>
 <html lang="en">
@@ -146,6 +191,12 @@ class RemoteSidebarProvider {
   .row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
   button { background: #4a3660; color: #fff; border: 1px solid #7c5ca3; border-radius: 6px; padding: 6px 10px; cursor: pointer; font-size: 12px; }
   button:hover { background: #60467c; }
+  .kick-btn { background: #7f1d1d; border-color: #ef4444; padding: 4px 10px; font-size: 11px; font-weight: 600; }
+  .kick-btn:hover { background: #b91c1c; }
+  .client-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0; border-top: 1px solid #332445; }
+  .client-row:first-of-type { border-top: none; }
+  .client-meta { min-width: 0; }
+  .client-name { font-weight: 600; color: #f4ead8; word-break: break-word; }
   .muted { color: #a796b5; font-size: 11px; }
 </style>
 </head>
@@ -156,15 +207,21 @@ class RemoteSidebarProvider {
       <span class="badge ${isRunning ? 'on' : 'off'}">${isRunning ? 'RUNNING' : 'STOPPED'}</span>
     </div>
     <p class="muted" style="margin:6px 0 4px;">Endpoint (LAN / DDNS)</p>
-    <div class="mono">${connectUrl}</div>
-    <p class="muted" style="margin:8px 0 4px;">Access Token · Connected Phones: <b>${clients}</b></p>
-    <div class="mono">${masked}</div>
+    <div class="mono">${escapeHtml(connectUrl)}</div>
+    <p class="muted" style="margin:8px 0 4px;">Access Token</p>
+    <div class="mono">${escapeHtml(masked)}</div>
     <div class="row">
       <button onclick="send('copyUrl')">Copy URL</button>
       <button onclick="send('copyToken')">Copy Token</button>
       <button onclick="send('regen')">Rotate Token</button>
       <button onclick="send('${isRunning ? 'stop' : 'start'}')">${isRunning ? 'Stop' : 'Start'}</button>
     </div>
+  </div>
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+      <strong>Connected Clients (${clientList.length})</strong>
+    </div>
+    ${clientsHtml}
   </div>
   <div class="card">
     <strong>Scan with Flutter App</strong>
@@ -174,6 +231,10 @@ class RemoteSidebarProvider {
   <script>
     const vscode = acquireVsCodeApi();
     const send = (cmd) => vscode.postMessage({ cmd });
+    const kickClient = (el) => {
+      const username = decodeURIComponent(el.getAttribute('data-user') || '');
+      if (username) vscode.postMessage({ cmd: 'kick', username });
+    };
   </script>
 </body>
 </html>`;

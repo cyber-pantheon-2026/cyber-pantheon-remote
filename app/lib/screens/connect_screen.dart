@@ -8,14 +8,20 @@ import 'dashboard_screen.dart';
 
 class ConnectScreen extends StatefulWidget {
   final ServerConfig? initialConfig;
+  final String? noticeBanner;
 
-  const ConnectScreen({super.key, this.initialConfig});
+  const ConnectScreen({
+    super.key,
+    this.initialConfig,
+    this.noticeBanner,
+  });
 
   @override
   State<ConnectScreen> createState() => _ConnectScreenState();
 }
 
 class _ConnectScreenState extends State<ConnectScreen> {
+  late final TextEditingController _usernameController;
   late final TextEditingController _urlController;
   late final TextEditingController _portController;
   late final TextEditingController _tokenController;
@@ -26,6 +32,9 @@ class _ConnectScreenState extends State<ConnectScreen> {
   @override
   void initState() {
     super.initState();
+    _usernameController = TextEditingController(
+      text: widget.initialConfig?.username ?? '',
+    );
     _urlController = TextEditingController(
       text: widget.initialConfig?.baseUrl ?? 'http://192.168.0.133',
     );
@@ -35,15 +44,40 @@ class _ConnectScreenState extends State<ConnectScreen> {
     _tokenController = TextEditingController(
       text: widget.initialConfig?.token ?? '',
     );
+    _error = widget.noticeBanner;
+    _loadSavedDefaults();
+  }
+
+  Future<void> _loadSavedDefaults() async {
+    if (widget.initialConfig != null) return;
+    final prefs = await SharedPreferences.getInstance();
+    final savedUser = prefs.getString('cp_remote_username') ?? '';
+    final savedUrl = prefs.getString('cp_remote_url') ?? '';
+    final savedPort = prefs.getInt('cp_remote_port');
+    if (!mounted) return;
+    setState(() {
+      if (savedUser.isNotEmpty && _usernameController.text.isEmpty) {
+        _usernameController.text = savedUser;
+      }
+      if (savedUrl.isNotEmpty) _urlController.text = savedUrl;
+      if (savedPort != null) _portController.text = '$savedPort';
+    });
   }
 
   @override
   void dispose() {
+    _usernameController.dispose();
     _urlController.dispose();
     _portController.dispose();
     _tokenController.dispose();
     super.dispose();
   }
+
+  bool get _canConnect =>
+      !_connecting &&
+      _usernameController.text.trim().isNotEmpty &&
+      _urlController.text.trim().isNotEmpty &&
+      _tokenController.text.trim().isNotEmpty;
 
   void _applyQrPayload(String raw) {
     final trimmed = raw.trim();
@@ -147,12 +181,17 @@ class _ConnectScreenState extends State<ConnectScreen> {
   }
 
   Future<void> _connect() async {
+    final username = _usernameController.text.trim();
     final baseUrl = _urlController.text.trim();
     final port = int.tryParse(_portController.text.trim()) ?? 48731;
     final token = _tokenController.text.trim();
 
+    if (username.isEmpty) {
+      setState(() => _error = '請輸入必填的 Username 才能連線。');
+      return;
+    }
     if (baseUrl.isEmpty || token.isEmpty) {
-      setState(() => _error = 'Please enter both Server URL and Access Token.');
+      setState(() => _error = '請填寫 Server URL 與 Access Token。');
       return;
     }
 
@@ -161,7 +200,12 @@ class _ConnectScreenState extends State<ConnectScreen> {
       _error = null;
     });
 
-    final config = ServerConfig(baseUrl: baseUrl, port: port, token: token);
+    final config = ServerConfig(
+      baseUrl: baseUrl,
+      port: port,
+      token: token,
+      username: username,
+    );
     final api = RemoteApiClient(config);
 
     try {
@@ -169,9 +213,11 @@ class _ConnectScreenState extends State<ConnectScreen> {
       if (!healthy) {
         throw Exception('Health check failed at ${config.resolvedHttpBase}/health');
       }
-      await api.fetchStatus();
+      // Verify token + unique username before opening dashboard WS
+      await api.fetchStatus(checkUnique: true);
 
       final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('cp_remote_username', username);
       await prefs.setString('cp_remote_url', baseUrl);
       await prefs.setInt('cp_remote_port', port);
       await prefs.setString('cp_remote_token', token);
@@ -180,6 +226,9 @@ class _ConnectScreenState extends State<ConnectScreen> {
       Navigator.of(context).pushReplacement(
         MaterialPageRoute(builder: (_) => DashboardScreen(config: config)),
       );
+    } on RemoteApiException catch (err) {
+      if (!mounted) return;
+      setState(() => _error = err.message);
     } catch (err) {
       if (!mounted) return;
       setState(() {
@@ -242,7 +291,20 @@ class _ConnectScreenState extends State<ConnectScreen> {
                           ),
                           const SizedBox(height: 16),
                           TextField(
+                            controller: _usernameController,
+                            onChanged: (_) => setState(() {}),
+                            decoration: const InputDecoration(
+                              labelText: 'Username (必填 · 唯一識別名稱)',
+                              hintText: 'e.g. MasterPhone',
+                              prefixIcon: Icon(Icons.person_outline),
+                              border: OutlineInputBorder(),
+                            ),
+                            textInputAction: TextInputAction.next,
+                          ),
+                          const SizedBox(height: 14),
+                          TextField(
                             controller: _urlController,
+                            onChanged: (_) => setState(() {}),
                             decoration: const InputDecoration(
                               labelText: 'Server URL (LAN IP or DDNS)',
                               hintText: 'http://192.168.0.133 or http://home.ddns.net',
@@ -265,6 +327,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
                           const SizedBox(height: 14),
                           TextField(
                             controller: _tokenController,
+                            onChanged: (_) => setState(() {}),
                             obscureText: _obscureToken,
                             decoration: InputDecoration(
                               labelText: 'Bearer Access Token',
@@ -286,17 +349,27 @@ class _ConnectScreenState extends State<ConnectScreen> {
                               decoration: BoxDecoration(
                                 color: Colors.redAccent.withValues(alpha: 0.14),
                                 borderRadius: BorderRadius.circular(8),
-                                border: Border.all(color: Colors.redAccent.withValues(alpha: 0.5)),
+                                border: Border.all(
+                                  color: Colors.redAccent.withValues(alpha: 0.5),
+                                ),
                               ),
-                              child: Text(
-                                _error!,
-                                style: const TextStyle(color: Colors.redAccent, fontSize: 12),
+                              child: Row(
+                                children: [
+                                  const Icon(Icons.error_outline, color: Colors.redAccent, size: 18),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      _error!,
+                                      style: const TextStyle(color: Colors.redAccent, fontSize: 12),
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
                           ],
                           const SizedBox(height: 18),
                           FilledButton.icon(
-                            onPressed: _connecting ? null : _connect,
+                            onPressed: _canConnect ? _connect : null,
                             icon: _connecting
                                 ? const SizedBox(
                                     width: 16,

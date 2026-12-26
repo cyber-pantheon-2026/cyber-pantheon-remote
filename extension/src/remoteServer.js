@@ -1,10 +1,15 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const fs = require('node:fs');
 const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
 const { WebSocketServer } = require('ws');
 
-const MAX_BODY_BYTES = 32 * 1024;
+const MAX_BODY_BYTES = 64 * 1024;
+const MAX_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB binary limit per upload
+const MAX_UPLOAD_JSON_BYTES = 22 * 1024 * 1024; // base64 overhead (~33%) + JSON wrapper
 
 function constantTimeEquals(a, b) {
   const bufA = Buffer.from(String(a || ''), 'utf8');
@@ -25,20 +30,54 @@ function extractToken(req, parsedUrl) {
   return parsedUrl.searchParams.get('token') || '';
 }
 
-function readJsonBody(req) {
+function extractUsername(req, parsedUrl) {
+  const headerUser = req.headers['x-remote-username'];
+  const raw =
+    typeof headerUser === 'string' && headerUser.trim()
+      ? headerUser
+      : parsedUrl.searchParams.get('username') || '';
+  return String(raw).trim().slice(0, 48);
+}
+
+function normalizeClientIp(req) {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim();
+  }
+  const addr = req.socket?.remoteAddress || 'unknown';
+  return addr.startsWith('::ffff:') ? addr.slice(7) : addr;
+}
+
+function sanitizeFilename(rawName) {
+  const base = path.basename(String(rawName || 'upload.bin')).replace(/[\x00-\x1f]/g, '');
+  const safe = base.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '');
+  return safe || 'upload.bin';
+}
+
+function sanitizeConversationId(cid) {
+  const safe = String(cid || '').replace(/[^a-zA-Z0-9._-]/g, '');
+  if (!safe || safe === '.' || safe === '..') return null;
+  return safe;
+}
+
+function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let rejected = false;
     req.on('data', (chunk) => {
+      if (rejected) return;
       total += chunk.length;
-      if (total > MAX_BODY_BYTES) {
+      if (total > maxBytes) {
+        rejected = true;
         reject(new Error('PAYLOAD_TOO_LARGE'));
-        req.destroy();
+        req.resume();
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (rejected) return;
       const raw = Buffer.concat(chunks).toString('utf8').trim();
       if (!raw) return resolve({});
       try {
@@ -47,7 +86,9 @@ function readJsonBody(req) {
         reject(new Error('INVALID_JSON'));
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (!rejected) reject(err);
+    });
   });
 }
 
@@ -56,15 +97,67 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-function createRemoteServer({ store, token, host = '0.0.0.0', port = 48731, pollMs = 3000 }) {
+function createRemoteServer({
+  store,
+  token,
+  host = '0.0.0.0',
+  port = 48731,
+  pollMs = 3000,
+  onClientsChanged = null,
+}) {
   let activeToken = token || crypto.randomBytes(24).toString('hex');
   let pollTimer = null;
+  // Map<lowercaseUsername, { username, ip, connectedAt, ws }>
+  const activeClients = new Map();
+
+  function notifyClientsChanged() {
+    if (typeof onClientsChanged === 'function') {
+      try {
+        onClientsChanged(getClients());
+      } catch {
+        // Ignore listener errors.
+      }
+    }
+  }
+
+  function getClients() {
+    return Array.from(activeClients.values()).map((c) => ({
+      username: c.username,
+      ip: c.ip,
+      connectedAt: c.connectedAt,
+    }));
+  }
+
+  function kickClient(username) {
+    const key = String(username || '').trim().toLowerCase();
+    const entry = activeClients.get(key);
+    if (!entry) return false;
+    // Remove immediately so the username is released right away
+    activeClients.delete(key);
+    try {
+      entry.ws.close(4010, 'KICKED_BY_HOST');
+    } catch {
+      // Ignore already closed socket
+    }
+    notifyClientsChanged();
+    return true;
+  }
+
+  function resolveUploadDir(cid) {
+    const safeCid = sanitizeConversationId(cid);
+    if (!safeCid) return null;
+    const baseBrain = store.brainDir || path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+    return path.join(baseBrain, safeCid, '.user_uploaded');
+  }
 
   const httpServer = http.createServer(async (req, res) => {
     // CORS headers for direct LAN / DDNS mobile & web clients
     res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Remote-Token');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, X-Remote-Token, X-Remote-Username, X-Remote-Check-Unique'
+    );
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -80,8 +173,8 @@ function createRemoteServer({ store, token, host = '0.0.0.0', port = 48731, poll
       sendJson(res, 200, {
         ok: true,
         service: 'cyber-pantheon-remote',
-        version: '1.0.0',
-        wsClients: wss.clients.size,
+        version: '1.1.0',
+        wsClients: activeClients.size,
       });
       return;
     }
@@ -93,8 +186,40 @@ function createRemoteServer({ store, token, host = '0.0.0.0', port = 48731, poll
       return;
     }
 
+    // All /api/* endpoints require a non-empty username
+    const username = extractUsername(req, parsedUrl);
+    if (!username) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'USERNAME_REQUIRED',
+        message: 'A non-empty X-Remote-Username header or username query parameter is required.',
+      });
+      return;
+    }
+
+    // Pre-connect uniqueness verification (used by ConnectScreen before opening WS)
+    const checkUnique =
+      req.headers['x-remote-check-unique'] === '1' ||
+      parsedUrl.searchParams.get('checkUnique') === '1';
+    if (checkUnique && activeClients.has(username.toLowerCase())) {
+      sendJson(res, 409, {
+        ok: false,
+        error: 'USERNAME_IN_USE',
+        message: `Username "${username}" is already connected.`,
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/clients') {
+      sendJson(res, 200, { ok: true, count: activeClients.size, clients: getClients() });
+      return;
+    }
+
     if (req.method === 'GET' && pathname === '/api/status') {
-      sendJson(res, 200, store.getStatus());
+      sendJson(res, 200, {
+        ...store.getStatus(),
+        connectedClients: activeClients.size,
+      });
       return;
     }
 
@@ -111,12 +236,108 @@ function createRemoteServer({ store, token, host = '0.0.0.0', port = 48731, poll
       return;
     }
 
+    const uploadMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/upload$/);
+    if (req.method === 'POST' && uploadMatch) {
+      const cid = decodeURIComponent(uploadMatch[1]);
+      const uploadDir = resolveUploadDir(cid);
+      if (!uploadDir) {
+        sendJson(res, 400, { ok: false, error: 'INVALID_CONVERSATION_ID' });
+        return;
+      }
+      let body;
+      try {
+        body = await readJsonBody(req, MAX_UPLOAD_JSON_BYTES);
+      } catch (err) {
+        sendJson(res, err.message === 'PAYLOAD_TOO_LARGE' ? 413 : 400, {
+          ok: false,
+          error: err.message,
+        });
+        return;
+      }
+
+      const rawFiles = Array.isArray(body.files)
+        ? body.files
+        : body.filename && body.contentBase64
+          ? [{ filename: body.filename, contentBase64: body.contentBase64, mimeType: body.mimeType }]
+          : [];
+
+      if (rawFiles.length === 0) {
+        sendJson(res, 400, { ok: false, error: 'NO_FILES_PROVIDED' });
+        return;
+      }
+
+      fs.mkdirSync(uploadDir, { recursive: true });
+      const savedFiles = [];
+      let totalBinaryBytes = 0;
+
+      for (const item of rawFiles) {
+        const safeName = sanitizeFilename(item.filename);
+        const rawB64 = String(item.contentBase64 || '').replace(/^data:[^;]+;base64,/, '');
+        const buf = Buffer.from(rawB64, 'base64');
+        totalBinaryBytes += buf.length;
+        if (buf.length === 0) {
+          sendJson(res, 400, { ok: false, error: 'EMPTY_FILE' });
+          return;
+        }
+        if (buf.length > MAX_UPLOAD_BYTES || totalBinaryBytes > MAX_UPLOAD_BYTES) {
+          sendJson(res, 413, {
+            ok: false,
+            error: 'FILE_TOO_LARGE',
+            message: 'Uploaded file exceeds the 15 MB limit.',
+          });
+          return;
+        }
+        const stamped = `${Date.now()}_${crypto.randomBytes(3).toString('hex')}_${safeName}`;
+        const destPath = path.resolve(uploadDir, stamped);
+        if (!destPath.startsWith(path.resolve(uploadDir) + path.sep)) {
+          sendJson(res, 400, { ok: false, error: 'INVALID_FILENAME' });
+          return;
+        }
+        fs.writeFileSync(destPath, buf);
+        savedFiles.push({
+          filename: safeName,
+          storedName: stamped,
+          path: destPath,
+          size: buf.length,
+          mimeType: String(item.mimeType || 'application/octet-stream'),
+        });
+      }
+
+      const promptText = String(body.prompt || body.message || '').trim();
+      let dispatchResult = null;
+      if (promptText || body.dispatch === true) {
+        const attachLines = savedFiles.map((f) => `[Uploaded file: ${f.path}]`).join('\n');
+        const combined = promptText ? `${promptText}\n\n${attachLines}` : attachLines;
+        dispatchResult = await store.sendConversationMessage(cid, combined);
+        if (dispatchResult.ok) {
+          broadcast({
+            type: 'command_sent',
+            conversationId: cid,
+            username,
+            text: combined,
+            files: savedFiles,
+            ts: Date.now(),
+          });
+        }
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        conversationId: cid,
+        username,
+        files: savedFiles,
+        delivered: dispatchResult ? Boolean(dispatchResult.ok) : false,
+        dispatch: dispatchResult,
+      });
+      return;
+    }
+
     const sendMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/send$/);
     if (req.method === 'POST' && sendMatch) {
       const cid = decodeURIComponent(sendMatch[1]);
       let body;
       try {
-        body = await readJsonBody(req);
+        body = await readJsonBody(req, MAX_BODY_BYTES);
       } catch (err) {
         sendJson(res, err.message === 'PAYLOAD_TOO_LARGE' ? 413 : 400, {
           ok: false,
@@ -125,13 +346,26 @@ function createRemoteServer({ store, token, host = '0.0.0.0', port = 48731, poll
         return;
       }
       const promptText = String(body.prompt || body.message || body.text || '').trim();
-      if (!promptText) {
+      const attachments = Array.isArray(body.attachments) ? body.attachments : [];
+      const attachLines = attachments
+        .filter((a) => a && typeof a.path === 'string' && a.path.trim())
+        .map((a) => `[Uploaded file: ${a.path.trim()}]`)
+        .join('\n');
+      const finalPrompt = [promptText, attachLines].filter(Boolean).join('\n\n').trim();
+
+      if (!finalPrompt) {
         sendJson(res, 400, { ok: false, error: 'EMPTY_PROMPT' });
         return;
       }
-      const result = await store.sendConversationMessage(cid, promptText);
+      const result = await store.sendConversationMessage(cid, finalPrompt);
       if (result.ok) {
-        broadcast({ type: 'command_sent', conversationId: cid, text: promptText, ts: Date.now() });
+        broadcast({
+          type: 'command_sent',
+          conversationId: cid,
+          username,
+          text: finalPrompt,
+          ts: Date.now(),
+        });
       }
       sendJson(res, result.status || (result.ok ? 200 : 500), result);
       return;
@@ -150,22 +384,54 @@ function createRemoteServer({ store, token, host = '0.0.0.0', port = 48731, poll
       socket.destroy();
       return;
     }
+    const username = extractUsername(req, parsedUrl);
     wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit('connection', ws, req);
+      wss.emit('connection', ws, req, username);
     });
   });
 
   function broadcast(payload) {
     const raw = JSON.stringify(payload);
-    for (const client of wss.clients) {
-      if (client.readyState === 1) {
-        client.send(raw);
+    for (const entry of activeClients.values()) {
+      if (entry.ws.readyState === 1) {
+        entry.ws.send(raw);
       }
     }
   }
 
-  wss.on('connection', (ws) => {
-    ws.send(JSON.stringify({ type: 'status', data: store.getStatus() }));
+  wss.on('connection', (ws, req, username) => {
+    if (!username) {
+      ws.close(4008, 'USERNAME_REQUIRED');
+      return;
+    }
+    const key = username.toLowerCase();
+    if (activeClients.has(key)) {
+      ws.close(4009, 'USERNAME_IN_USE');
+      return;
+    }
+
+    const entry = {
+      username,
+      ip: normalizeClientIp(req),
+      connectedAt: new Date().toISOString(),
+      ws,
+    };
+    activeClients.set(key, entry);
+    notifyClientsChanged();
+
+    ws.send(
+      JSON.stringify({
+        type: 'status',
+        data: { ...store.getStatus(), connectedClients: activeClients.size },
+      })
+    );
+
+    ws.on('close', () => {
+      if (activeClients.get(key)?.ws === ws) {
+        activeClients.delete(key);
+        notifyClientsChanged();
+      }
+    });
   });
 
   async function start() {
@@ -178,8 +444,11 @@ function createRemoteServer({ store, token, host = '0.0.0.0', port = 48731, poll
     });
     if (pollMs > 0) {
       pollTimer = setInterval(() => {
-        if (wss.clients.size > 0) {
-          broadcast({ type: 'status', data: store.getStatus() });
+        if (activeClients.size > 0) {
+          broadcast({
+            type: 'status',
+            data: { ...store.getStatus(), connectedClients: activeClients.size },
+          });
         }
       }, pollMs);
       pollTimer.unref?.();
@@ -193,21 +462,33 @@ function createRemoteServer({ store, token, host = '0.0.0.0', port = 48731, poll
       clearInterval(pollTimer);
       pollTimer = null;
     }
-    for (const client of wss.clients) {
-      client.close(1001, 'Server stopping');
+    for (const entry of activeClients.values()) {
+      try {
+        entry.ws.close(1001, 'Server stopping');
+      } catch {
+        // Ignore
+      }
     }
+    activeClients.clear();
+    notifyClientsChanged();
     await new Promise((resolve) => httpServer.close(() => resolve()));
   }
 
   function setToken(nextToken) {
     activeToken = nextToken;
-    for (const client of wss.clients) {
-      client.close(4001, 'Token rotated');
+    for (const entry of activeClients.values()) {
+      try {
+        entry.ws.close(4001, 'Token rotated');
+      } catch {
+        // Ignore
+      }
     }
+    activeClients.clear();
+    notifyClientsChanged();
   }
 
   function getClientCount() {
-    return wss.clients.size;
+    return activeClients.size;
   }
 
   return {
@@ -217,10 +498,13 @@ function createRemoteServer({ store, token, host = '0.0.0.0', port = 48731, poll
     stop,
     setToken,
     getClientCount,
+    getClients,
+    kickClient,
     getToken: () => activeToken,
   };
 }
 
 module.exports = {
   createRemoteServer,
+  sanitizeFilename,
 };

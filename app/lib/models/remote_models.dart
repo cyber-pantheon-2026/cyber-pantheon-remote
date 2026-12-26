@@ -1,12 +1,16 @@
+import 'dart:typed_data';
+
 class ServerConfig {
   final String baseUrl;
   final int port;
   final String token;
+  final String username;
 
   const ServerConfig({
     required this.baseUrl,
     this.port = 48731,
     required this.token,
+    required this.username,
   });
 
   /// Builds normalized HTTP(S) base URL. If [baseUrl] already includes an explicit port
@@ -26,8 +30,23 @@ class ServerConfig {
     final wsBase = httpBase.startsWith('https://')
         ? httpBase.replaceFirst('https://', 'wss://')
         : httpBase.replaceFirst('http://', 'ws://');
-    return '$wsBase/ws?token=${Uri.encodeQueryComponent(token)}';
+    return '$wsBase/ws?token=${Uri.encodeQueryComponent(token)}'
+        '&username=${Uri.encodeQueryComponent(username.trim())}';
   }
+}
+
+class PendingAttachment {
+  final String filename;
+  final Uint8List bytes;
+  final String mimeType;
+  final bool isImage;
+
+  const PendingAttachment({
+    required this.filename,
+    required this.bytes,
+    required this.mimeType,
+    required this.isImage,
+  });
 }
 
 class TokenUsage {
@@ -65,6 +84,9 @@ class ConversationItem {
   final String title;
   final String preview;
   final String workspace;
+  final String projectId;
+  final String projectName;
+  final bool pinned;
   final String state; // 'working' | 'idle'
   final int? stepCount;
   final String? updatedAt;
@@ -76,22 +98,30 @@ class ConversationItem {
     required this.title,
     required this.preview,
     required this.workspace,
+    this.projectId = '',
+    String? projectName,
+    this.pinned = false,
     required this.state,
     this.stepCount,
     this.updatedAt,
     this.usage,
-  });
+  }) : projectName = projectName ?? workspace;
 
   bool get isWorking => state == 'working';
 
   factory ConversationItem.fromJson(Map<String, dynamic> json) {
     final u = json['usage'];
+    final ws = (json['workspace'] as String?) ?? 'Default';
+    final rawProj = (json['projectName'] as String?)?.trim();
     return ConversationItem(
       id: (json['id'] as String?) ?? '',
       shortId: (json['shortId'] as String?) ?? '',
       title: (json['title'] as String?) ?? 'Untitled',
       preview: (json['preview'] as String?) ?? '',
-      workspace: (json['workspace'] as String?) ?? 'Default',
+      workspace: ws,
+      projectId: (json['projectId'] as String?) ?? '',
+      projectName: (rawProj != null && rawProj.isNotEmpty) ? rawProj : ws,
+      pinned: json['pinned'] == true || json['pinned'] == 1,
       state: (json['state'] as String?) ?? 'idle',
       stepCount: (json['stepCount'] as num?)?.toInt(),
       updatedAt: json['updatedAt'] as String?,
@@ -108,6 +138,7 @@ class RemoteStatus {
   final int idleCount;
   final int totalTokens;
   final int cacheReadTokens;
+  final int connectedClients;
   final String activeModel;
   final List<ConversationItem> conversations;
 
@@ -119,6 +150,7 @@ class RemoteStatus {
     required this.idleCount,
     required this.totalTokens,
     required this.cacheReadTokens,
+    this.connectedClients = 0,
     required this.activeModel,
     required this.conversations,
   });
@@ -135,6 +167,7 @@ class RemoteStatus {
       idleCount: (summary['idleCount'] as num?)?.toInt() ?? 0,
       totalTokens: (summary['totalTokens'] as num?)?.toInt() ?? 0,
       cacheReadTokens: (summary['totalCacheReadTokens'] as num?)?.toInt() ?? 0,
+      connectedClients: (json['connectedClients'] as num?)?.toInt() ?? 0,
       activeModel: (quota['activeModel'] as String?) ?? 'gemini-4-neon-high',
       conversations: rawConvs
           .whereType<Map<String, dynamic>>()
@@ -168,4 +201,16 @@ String formatTokens(int n) {
   if (n >= 1000000) return '${(n / 1000000).toStringAsFixed(2)}M';
   if (n >= 1000) return '${(n / 1000).toStringAsFixed(1)}K';
   return '$n';
+}
+
+String formatRelativeTime(String? iso, {DateTime? now}) {
+  if (iso == null || iso.trim().isEmpty) return '';
+  final parsed = DateTime.tryParse(iso.trim());
+  if (parsed == null) return '';
+  final diff = (now ?? DateTime.now().toUtc()).difference(parsed.toUtc());
+  if (diff.isNegative || diff.inSeconds < 60) return 'now';
+  if (diff.inMinutes < 60) return '${diff.inMinutes}m';
+  if (diff.inHours < 24) return '${diff.inHours}h';
+  if (diff.inDays < 30) return '${diff.inDays}d';
+  return '${(diff.inDays / 30).floor()}mo';
 }

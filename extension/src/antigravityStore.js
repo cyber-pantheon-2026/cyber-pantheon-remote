@@ -43,16 +43,37 @@ function querySummariesRows(dbPath) {
       );
       const stepCol = cols.has('step_count') ? 'step_count' : 'NULL AS step_count';
       const wsCol = cols.has('workspace_uris') ? 'workspace_uris' : "'' AS workspace_uris";
+      const pinnedCol = cols.has('pinned') ? 'pinned' : '0 AS pinned';
       const rows = db
         .prepare(
           `SELECT conversation_id, title, preview, last_modified_time, status,
-                  project_id, agent_name, parent_conversation_id, ${stepCol}, ${wsCol}
+                  project_id, agent_name, parent_conversation_id, ${stepCol}, ${wsCol}, ${pinnedCol}
            FROM conversation_summaries
            WHERE killed = 0 AND (parent_conversation_id = '' OR parent_conversation_id IS NULL)
            ORDER BY last_modified_time DESC
            LIMIT 50`
         )
         .all();
+
+      const projectByCid = new Map();
+      try {
+        const ftsRows = db
+          .prepare(
+            `SELECT DISTINCT c0 AS cid, c12 AS project
+             FROM conversations_fts_content
+             WHERE c12 IS NOT NULL AND c12 != ''`
+          )
+          .all();
+        for (const fr of ftsRows) {
+          if (fr.cid && fr.project) projectByCid.set(fr.cid, String(fr.project));
+        }
+      } catch {
+        // Optional FTS content table not present in minimal/test databases
+      }
+
+      for (const r of rows) {
+        r.project_name = projectByCid.get(r.conversation_id) || '';
+      }
       return rows;
     } finally {
       db.close();
@@ -245,12 +266,17 @@ function createAntigravityStore(overrides = {}) {
       if (state === 'working') wsEntry.runningCount++;
       workspaceCounts.set(wsName, wsEntry);
 
+      const projectName = String(r.project_name || '').trim() || wsName;
+
       return {
         id: cid,
         shortId: cid.slice(0, 8),
         title: (r.title || r.agent_name || `Conversation ${cid.slice(0, 8)}`).trim(),
         preview: String(r.preview || '').slice(0, 200),
         workspace: wsName,
+        projectId: String(r.project_id || ''),
+        projectName,
+        pinned: Boolean(Number(r.pinned)),
         state,
         rawStatus: r.status || '',
         stepCount: typeof r.step_count === 'number' ? r.step_count : null,
@@ -338,6 +364,7 @@ function createAntigravityStore(overrides = {}) {
   }
 
   return {
+    brainDir: paths.brainDir,
     getStatus,
     getConversationDetail,
     sendConversationMessage,

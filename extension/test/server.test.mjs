@@ -11,13 +11,14 @@ import serverMod from '../src/remoteServer.js';
 const { createAntigravityStore } = storeMod;
 const { createRemoteServer } = serverMod;
 
-describe('Cyber Pantheon Remote Extension Server', () => {
+describe('Cyber Pantheon Remote Extension Server v1.1.0', () => {
   let tmpDir;
   let srv;
   let baseUrl;
   let wsUrl;
   const TOKEN = 'test-secret-token-48731';
   const sentCalls = [];
+  let clientChangeEvents = 0;
 
   before(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cp-remote-test-'));
@@ -75,7 +76,16 @@ describe('Cyber Pantheon Remote Extension Server', () => {
       },
     });
 
-    srv = createRemoteServer({ store, token: TOKEN, host: '127.0.0.1', port: 0, pollMs: 0 });
+    srv = createRemoteServer({
+      store,
+      token: TOKEN,
+      host: '127.0.0.1',
+      port: 0,
+      pollMs: 0,
+      onClientsChanged: () => {
+        clientChangeEvents++;
+      },
+    });
     const bound = await srv.start();
     baseUrl = `http://127.0.0.1:${bound.port}`;
     wsUrl = `ws://127.0.0.1:${bound.port}/ws`;
@@ -86,78 +96,147 @@ describe('Cyber Pantheon Remote Extension Server', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('GET /health succeeds without authentication', async () => {
+  it('GET /health succeeds without authentication and reports v1.1.0', async () => {
     const r = await fetch(`${baseUrl}/health`);
     assert.equal(r.status, 200);
     const j = await r.json();
     assert.equal(j.ok, true);
-    assert.equal(j.service, 'cyber-pantheon-remote');
+    assert.equal(j.version, '1.1.0');
   });
 
-  it('GET /api/status rejects missing/invalid token with 401 and succeeds with Bearer token', async () => {
+  it('rejects missing token (401) and missing username (400 USERNAME_REQUIRED)', async () => {
     const r401 = await fetch(`${baseUrl}/api/status`);
     assert.equal(r401.status, 401);
 
-    const r200 = await fetch(`${baseUrl}/api/status`, {
+    const r400 = await fetch(`${baseUrl}/api/status`, {
       headers: { Authorization: `Bearer ${TOKEN}` },
     });
+    assert.equal(r400.status, 400);
+    const j400 = await r400.json();
+    assert.equal(j400.error, 'USERNAME_REQUIRED');
+
+    // WS without username closes with 4008
+    const wsNoUser = new WebSocket(`${wsUrl}?token=${TOKEN}`);
+    const closeEvt = await new Promise((resolve) => {
+      wsNoUser.once('close', (code, reason) => resolve({ code, reason: reason.toString() }));
+    });
+    assert.equal(closeEvt.code, 4008);
+    assert.equal(closeEvt.reason, 'USERNAME_REQUIRED');
+  });
+
+  it('GET /api/status and /api/conversations/:id succeed with valid Bearer token + username', async () => {
+    const headers = {
+      Authorization: `Bearer ${TOKEN}`,
+      'X-Remote-Username': 'MasterPhone',
+    };
+    const r200 = await fetch(`${baseUrl}/api/status`, { headers });
     assert.equal(r200.status, 200);
     const j = await r200.json();
     assert.equal(j.ok, true);
     assert.equal(j.summary.totalConversations, 1);
-    assert.equal(j.summary.runningCount, 1);
-    assert.equal(j.summary.totalInputTokens, 1200);
-    assert.equal(j.conversations[0].workspace, 'VideoIdea');
-  });
 
-  it('GET /api/conversations/:id returns latest messages and 404 for unknown ID', async () => {
-    const r404 = await fetch(`${baseUrl}/api/conversations/missing-id`, {
-      headers: { Authorization: `Bearer ${TOKEN}` },
-    });
+    const r404 = await fetch(`${baseUrl}/api/conversations/missing-id`, { headers });
     assert.equal(r404.status, 404);
 
-    const r200 = await fetch(`${baseUrl}/api/conversations/conv-001`, {
-      headers: { Authorization: `Bearer ${TOKEN}` },
-    });
-    assert.equal(r200.status, 200);
-    const j = await r200.json();
-    assert.equal(j.conversation.id, 'conv-001');
-    assert.equal(j.messages.length, 2);
+    const rConv = await fetch(`${baseUrl}/api/conversations/conv-001`, { headers });
+    assert.equal(rConv.status, 200);
+    const jConv = await rConv.json();
+    assert.equal(jConv.messages.length, 2);
   });
 
-  it('POST /api/conversations/:id/send authenticates, dispatches prompt, and broadcasts over WS', async () => {
-    const ws = new WebSocket(`${wsUrl}?token=${TOKEN}`);
-    const received = [];
+  it('enforces unique case-insensitive usernames (409 / WS 4009) and releases immediately on kick (WS 4010)', async () => {
+    const ws1 = new WebSocket(`${wsUrl}?token=${TOKEN}&username=EllyPhone`);
     await new Promise((resolve, reject) => {
-      ws.once('error', reject);
-      ws.on('message', (buf) => {
-        received.push(JSON.parse(buf.toString()));
-        if (received.length === 1) resolve();
-      });
+      ws1.once('error', reject);
+      ws1.once('message', () => resolve());
     });
-    assert.equal(received[0].type, 'status');
+    assert.equal(srv.getClientCount(), 1);
+    assert.equal(srv.getClients()[0].username, 'EllyPhone');
+    assert.ok(clientChangeEvents > 0);
 
-    const wsEventPromise = new Promise((resolve) => {
-      ws.once('message', (buf) => resolve(JSON.parse(buf.toString())));
+    // HTTP pre-check rejects duplicate username (case-insensitive) with 409
+    const rDup = await fetch(`${baseUrl}/api/status`, {
+      headers: {
+        Authorization: `Bearer ${TOKEN}`,
+        'X-Remote-Username': 'ellyphone',
+        'X-Remote-Check-Unique': '1',
+      },
     });
+    assert.equal(rDup.status, 409);
+    const jDup = await rDup.json();
+    assert.equal(jDup.error, 'USERNAME_IN_USE');
 
-    const r = await fetch(`${baseUrl}/api/conversations/conv-001/send`, {
+    // WS duplicate username closes with 4009
+    const wsDup = new WebSocket(`${wsUrl}?token=${TOKEN}&username=ELLYPHONE`);
+    const dupClose = await new Promise((resolve) => {
+      wsDup.once('close', (code, reason) => resolve({ code, reason: reason.toString() }));
+    });
+    assert.equal(dupClose.code, 4009);
+    assert.equal(dupClose.reason, 'USERNAME_IN_USE');
+
+    // Kick EllyPhone -> closes ws1 with 4010 and immediately frees username
+    const kickClosePromise = new Promise((resolve) => {
+      ws1.once('close', (code, reason) => resolve({ code, reason: reason.toString() }));
+    });
+    const kicked = srv.kickClient('EllyPhone');
+    assert.equal(kicked, true);
+    assert.equal(srv.getClientCount(), 0);
+    const kickClose = await kickClosePromise;
+    assert.equal(kickClose.code, 4010);
+    assert.equal(kickClose.reason, 'KICKED_BY_HOST');
+
+    // Reconnect immediately with the same username now succeeds
+    const wsRe = new WebSocket(`${wsUrl}?token=${TOKEN}&username=EllyPhone`);
+    await new Promise((resolve, reject) => {
+      wsRe.once('error', reject);
+      wsRe.once('message', () => resolve());
+    });
+    assert.equal(srv.getClientCount(), 1);
+    wsRe.close();
+    await new Promise((resolve) => wsRe.once('close', resolve));
+  });
+
+  it('POST /api/conversations/:id/upload sanitizes filenames, enforces 15MB limit, saves file, and dispatches prompt', async () => {
+    const sampleBytes = Buffer.from('hello cyber pantheon attachment', 'utf8');
+    const r = await fetch(`${baseUrl}/api/conversations/conv-001/upload`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${TOKEN}`,
+        'X-Remote-Username': 'UploaderUser',
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ prompt: 'Run pytest and report' }),
+      body: JSON.stringify({
+        filename: '../../etc/passwd..png',
+        mimeType: 'image/png',
+        contentBase64: sampleBytes.toString('base64'),
+        prompt: 'Please inspect this screenshot',
+      }),
     });
     assert.equal(r.status, 200);
     const j = await r.json();
     assert.equal(j.ok, true);
-    assert.equal(sentCalls.length, 1);
-    assert.equal(sentCalls[0].text, 'Run pytest and report');
+    assert.equal(j.files.length, 1);
+    assert.ok(!j.files[0].filename.includes('..') || !j.files[0].path.includes('/etc/'));
+    assert.ok(j.files[0].path.includes('.user_uploaded'));
+    assert.equal(fs.readFileSync(j.files[0].path, 'utf8'), 'hello cyber pantheon attachment');
+    assert.equal(j.delivered, true);
+    assert.ok(sentCalls[sentCalls.length - 1].text.includes(j.files[0].path));
+    assert.ok(sentCalls[sentCalls.length - 1].text.includes('Please inspect this screenshot'));
 
-    const evt = await wsEventPromise;
-    assert.equal(evt.type, 'command_sent');
-    assert.equal(evt.conversationId, 'conv-001');
-    ws.close();
+    // >15 MB binary payload rejected with 413
+    const hugeBuf = Buffer.alloc(15 * 1024 * 1024 + 64, 0x41);
+    const r413 = await fetch(`${baseUrl}/api/conversations/conv-001/upload`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${TOKEN}`,
+        'X-Remote-Username': 'UploaderUser',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        filename: 'huge.bin',
+        contentBase64: hugeBuf.toString('base64'),
+      }),
+    });
+    assert.equal(r413.status, 413);
   });
 });

@@ -22,9 +22,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
   WebSocketChannel? _channel;
   StreamSubscription<dynamic>? _wsSub;
   RemoteStatus? _status;
-  String _selectedWorkspace = 'All';
   bool _loading = true;
   bool _wsConnected = false;
+  bool _navigatedOut = false;
   String? _error;
 
   @override
@@ -42,6 +42,27 @@ class _DashboardScreenState extends State<DashboardScreen> {
     super.dispose();
   }
 
+  Future<void> _returnToConnect({String? notice, bool clearToken = false}) async {
+    if (_navigatedOut || !mounted) return;
+    _navigatedOut = true;
+    await _wsSub?.cancel();
+    await _channel?.sink.close();
+    if (clearToken) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('cp_remote_token');
+    }
+    if (!mounted) return;
+    Navigator.of(context).pushAndRemoveUntil(
+      MaterialPageRoute(
+        builder: (_) => ConnectScreen(
+          initialConfig: widget.config,
+          noticeBanner: notice,
+        ),
+      ),
+      (_) => false,
+    );
+  }
+
   Future<void> _refresh() async {
     setState(() {
       _loading = _status == null;
@@ -52,6 +73,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
       if (!mounted) return;
       setState(() {
         _status = status;
+        _loading = false;
+      });
+    } on RemoteApiException catch (err) {
+      if (!mounted) return;
+      if (err.code == 'UNAUTHORIZED' || err.code == 'USERNAME_IN_USE') {
+        await _returnToConnect(notice: err.message);
+        return;
+      }
+      setState(() {
+        _error = err.message;
         _loading = false;
       });
     } catch (err) {
@@ -74,12 +105,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
           if (!mounted) return;
           try {
             final decoded = jsonDecode(event.toString()) as Map<String, dynamic>;
-            if (decoded['type'] == 'status' && decoded['payload'] is Map<String, dynamic>) {
+            final rawStatus = decoded['data'] ?? decoded['payload'];
+            if (decoded['type'] == 'status' && rawStatus is Map<String, dynamic>) {
               setState(() {
                 _wsConnected = true;
-                _status = RemoteStatus.fromJson(
-                  decoded['payload'] as Map<String, dynamic>,
-                );
+                _status = RemoteStatus.fromJson(rawStatus);
               });
             }
           } catch (_) {
@@ -90,7 +120,18 @@ class _DashboardScreenState extends State<DashboardScreen> {
           if (mounted) setState(() => _wsConnected = false);
         },
         onDone: () {
-          if (mounted) setState(() => _wsConnected = false);
+          if (!mounted) return;
+          final code = ch.closeCode;
+          final reason = ch.closeReason ?? '';
+          setState(() => _wsConnected = false);
+
+          if (code == 4010 || reason == 'KICKED_BY_HOST') {
+            _returnToConnect(notice: '您已被電腦端管理員踢出連線');
+          } else if (code == 4009 || reason == 'USERNAME_IN_USE') {
+            _returnToConnect(notice: '該 Username 已在線，請更換名稱');
+          } else if (code == 4001) {
+            _returnToConnect(notice: 'Access Token 已重設，請重新掃碼連線', clearToken: true);
+          }
         },
       );
     } catch (_) {
@@ -98,29 +139,32 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
   }
 
-  Future<void> _disconnect() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove('cp_remote_token');
-    if (!mounted) return;
-    Navigator.of(context).pushReplacement(
-      MaterialPageRoute(builder: (_) => ConnectScreen(initialConfig: widget.config)),
+  void _openConversation(ConversationItem item) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => ConversationScreen(
+          config: widget.config,
+          conversation: item,
+          allConversations: _status?.conversations ?? const [],
+        ),
+      ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final status = _status;
-    final workspaces = <String>{'All'};
-    if (status != null) {
-      for (final c in status.conversations) {
-        workspaces.add(c.workspace);
-      }
+    final allConvs = status?.conversations ?? const <ConversationItem>[];
+    final pinnedConvs = allConvs.where((c) => c.pinned).toList();
+    final unpinnedConvs = allConvs.where((c) => !c.pinned).toList();
+
+    // Group unpinned conversations by projectName (matching desktop Antigravity sidebar)
+    final Map<String, List<ConversationItem>> projectsMap = {};
+    for (final c in unpinnedConvs) {
+      final key = c.projectName.isNotEmpty ? c.projectName : c.workspace;
+      projectsMap.putIfAbsent(key, () => []).add(c);
     }
-    final filtered = status == null
-        ? const <ConversationItem>[]
-        : status.conversations
-            .where((c) => _selectedWorkspace == 'All' || c.workspace == _selectedWorkspace)
-            .toList();
+    final projectNames = projectsMap.keys.toList();
 
     return Scaffold(
       appBar: AppBar(
@@ -136,11 +180,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   color: _wsConnected ? const Color(0xFF4ADE80) : Colors.amber,
                 ),
                 const SizedBox(width: 6),
-                Text(
-                  status?.hostName ?? widget.config.resolvedHttpBase,
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: Colors.white.withValues(alpha: 0.7),
+                Flexible(
+                  child: Text(
+                    '${widget.config.username} @ ${status?.hostName ?? widget.config.resolvedHttpBase}',
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: Colors.white.withValues(alpha: 0.72),
+                    ),
                   ),
                 ),
               ],
@@ -154,9 +201,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
             onPressed: _refresh,
           ),
           IconButton(
-            tooltip: 'Connection Settings',
-            icon: const Icon(Icons.settings_ethernet),
-            onPressed: _disconnect,
+            tooltip: 'Disconnect & Settings',
+            icon: const Icon(Icons.logout_rounded),
+            onPressed: () => _returnToConnect(clearToken: true),
           ),
         ],
       ),
@@ -165,7 +212,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           : RefreshIndicator(
               onRefresh: _refresh,
               child: ListView(
-                padding: const EdgeInsets.all(16),
+                padding: const EdgeInsets.all(14),
                 children: [
                   if (_error != null)
                     Card(
@@ -179,43 +226,130 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       ),
                     ),
                   if (status != null) _buildTelemetryCard(status),
-                  const SizedBox(height: 12),
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: workspaces.map((ws) {
-                        final selected = ws == _selectedWorkspace;
-                        return Padding(
-                          padding: const EdgeInsets.only(right: 8),
-                          child: ChoiceChip(
-                            label: Text(ws),
-                            selected: selected,
-                            onSelected: (_) => setState(() => _selectedWorkspace = ws),
-                          ),
-                        );
-                      }).toList(),
+                  const SizedBox(height: 14),
+                  if (pinnedConvs.isNotEmpty) ...[
+                    _buildSectionHeader(
+                      icon: Icons.push_pin_rounded,
+                      label: 'Pinned',
+                      count: pinnedConvs.length,
+                      color: const Color(0xFFFB7299),
                     ),
+                    const SizedBox(height: 6),
+                    ...pinnedConvs.map((c) => _buildConversationTile(c, isPinned: true)),
+                    const SizedBox(height: 14),
+                  ],
+                  _buildSectionHeader(
+                    icon: Icons.folder_copy_outlined,
+                    label: 'Projects',
+                    count: projectNames.length,
+                    color: const Color(0xFF4FACFE),
                   ),
-                  const SizedBox(height: 12),
-                  if (filtered.isEmpty)
+                  const SizedBox(height: 6),
+                  if (projectNames.isEmpty && pinnedConvs.isEmpty)
                     const Padding(
                       padding: EdgeInsets.symmetric(vertical: 36),
                       child: Center(
-                        child: Text('No conversations found in this workspace.'),
+                        child: Text('No conversations found on this Antigravity host.'),
                       ),
                     )
                   else
-                    ...filtered.map(_buildConversationCard),
+                    ...projectNames.map((proj) {
+                      final items = projectsMap[proj]!;
+                      final runningInProj = items.where((c) => c.isWorking).length;
+                      return Card(
+                        margin: const EdgeInsets.only(bottom: 10),
+                        clipBehavior: Clip.antiAlias,
+                        child: ExpansionTile(
+                          initiallyExpanded: true,
+                          shape: const Border(),
+                          collapsedShape: const Border(),
+                          leading: const Icon(
+                            Icons.folder_rounded,
+                            color: Color(0xFF8B5CF6),
+                            size: 20,
+                          ),
+                          title: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  proj,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 14,
+                                  ),
+                                ),
+                              ),
+                              if (runningInProj > 0)
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFFB7299).withValues(alpha: 0.2),
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  child: Text(
+                                    '$runningInProj active',
+                                    style: const TextStyle(
+                                      fontSize: 10,
+                                      color: Color(0xFFFB7299),
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          children: items
+                              .map((c) => _buildConversationTile(c, inFolder: true))
+                              .toList(),
+                        ),
+                      );
+                    }),
                 ],
               ),
             ),
     );
   }
 
+  Widget _buildSectionHeader({
+    required IconData icon,
+    required String label,
+    required int count,
+    required Color color,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      child: Row(
+        children: [
+          Icon(icon, size: 15, color: color),
+          const SizedBox(width: 6),
+          Text(
+            label.toUpperCase(),
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 0.8,
+              color: Colors.white.withValues(alpha: 0.72),
+            ),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            '($count)',
+            style: TextStyle(
+              fontSize: 11,
+              color: Colors.white.withValues(alpha: 0.45),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildTelemetryCard(RemoteStatus status) {
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -226,16 +360,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 Expanded(
                   child: Text(
                     'Model: ${status.activeModel}',
+                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
                   ),
                 ),
                 Text(
-                  '${status.runningCount} working / ${status.idleCount} idle',
-                  style: const TextStyle(fontSize: 12, color: Color(0xFF4FACFE)),
+                  '${status.runningCount} working · ${status.idleCount} idle',
+                  style: const TextStyle(fontSize: 11.5, color: Color(0xFF4FACFE)),
                 ),
               ],
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 10),
             Row(
               children: [
                 _metricTile('Conversations', '${status.totalConversations}'),
@@ -256,7 +391,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
         children: [
           Text(
             value,
-            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
           ),
           Text(
             label,
@@ -267,61 +402,114 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
-  Widget _buildConversationCard(ConversationItem item) {
-    return Card(
-      margin: const EdgeInsets.only(bottom: 10),
-      child: ListTile(
-        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-        leading: CircleAvatar(
-          backgroundColor: item.isWorking
-              ? const Color(0xFFFB7299).withValues(alpha: 0.2)
-              : const Color(0xFF8B5CF6).withValues(alpha: 0.2),
-          child: Icon(
-            item.isWorking ? Icons.play_arrow_rounded : Icons.chat_bubble_outline,
-            color: item.isWorking ? const Color(0xFFFB7299) : const Color(0xFF8B5CF6),
+  Widget _buildConversationTile(
+    ConversationItem item, {
+    bool isPinned = false,
+    bool inFolder = false,
+  }) {
+    final relTime = formatRelativeTime(item.updatedAt);
+    final tile = ListTile(
+      dense: inFolder,
+      contentPadding: EdgeInsets.symmetric(
+        horizontal: inFolder ? 16 : 14,
+        vertical: inFolder ? 2 : 6,
+      ),
+      leading: Stack(
+        alignment: Alignment.center,
+        children: [
+          CircleAvatar(
+            radius: inFolder ? 15 : 18,
+            backgroundColor: item.isWorking
+                ? const Color(0xFFFB7299).withValues(alpha: 0.22)
+                : const Color(0xFF8B5CF6).withValues(alpha: 0.2),
+            child: Icon(
+              isPinned
+                  ? Icons.push_pin_rounded
+                  : (item.isWorking
+                      ? Icons.play_arrow_rounded
+                      : Icons.chat_bubble_outline),
+              size: inFolder ? 16 : 18,
+              color: item.isWorking
+                  ? const Color(0xFFFB7299)
+                  : const Color(0xFF8B5CF6),
+            ),
           ),
-        ),
-        title: Text(
-          item.title,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
-        ),
-        subtitle: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            if (item.preview.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Text(
-                  item.preview,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: Colors.white.withValues(alpha: 0.72),
-                  ),
+          if (item.isWorking)
+            Positioned(
+              right: 0,
+              bottom: 0,
+              child: Container(
+                width: 9,
+                height: 9,
+                decoration: BoxDecoration(
+                  color: const Color(0xFF4ADE80),
+                  shape: BoxShape.circle,
+                  border: Border.all(color: const Color(0xFF1C1429), width: 1.5),
                 ),
               ),
-            const SizedBox(height: 6),
-            Text(
-              '${item.workspace} • ${item.usage != null ? formatTokens(item.usage!.totalTokens) : "0"} tokens',
-              style: TextStyle(fontSize: 11, color: Colors.white.withValues(alpha: 0.55)),
             ),
-          ],
+        ],
+      ),
+      title: Text(
+        item.title,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+      ),
+      subtitle: Text(
+        item.preview.isNotEmpty
+            ? item.preview
+            : '${item.projectName} • ${item.usage != null ? formatTokens(item.usage!.totalTokens) : "0"} tokens',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          fontSize: 12,
+          color: Colors.white.withValues(alpha: 0.65),
         ),
-        trailing: const Icon(Icons.chevron_right),
-        onTap: () {
-          Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (_) => ConversationScreen(
-                config: widget.config,
-                conversation: item,
+      ),
+      trailing: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          if (item.isWorking)
+            const Text(
+              'LIVE',
+              style: TextStyle(
+                fontSize: 10,
+                fontWeight: FontWeight.bold,
+                color: Color(0xFF4ADE80),
+              ),
+            )
+          else if (relTime.isNotEmpty)
+            Text(
+              relTime,
+              style: TextStyle(
+                fontSize: 11,
+                color: Colors.white.withValues(alpha: 0.55),
               ),
             ),
-          );
-        },
+          const SizedBox(height: 2),
+          Icon(
+            Icons.chevron_right,
+            size: 16,
+            color: Colors.white.withValues(alpha: 0.4),
+          ),
+        ],
       ),
+      onTap: () => _openConversation(item),
+    );
+
+    if (inFolder) {
+      return Column(
+        children: [
+          const Divider(height: 1, color: Color(0xFF2B1E3F)),
+          tile,
+        ],
+      );
+    }
+    return Card(
+      margin: const EdgeInsets.only(bottom: 8),
+      child: tile,
     );
   }
 }

@@ -2,7 +2,7 @@
   "name": "cyber-pantheon-remote",
   "displayName": "Cyber Pantheon Remote",
   "description": "Control and monitor your local Google Antigravity IDE workspaces, conversations, and quota from your phone (Flutter companion app) over LAN or Router Port Forwarding / DDNS.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "publisher": "cyber-pantheon-2026",
   "license": "MIT",
   "repository": {

@@ -61,9 +61,15 @@ class _BootstrapGateState extends State<_BootstrapGate> {
     final url = prefs.getString('cp_remote_url') ?? '';
     final port = prefs.getInt('cp_remote_port') ?? 48731;
     final token = prefs.getString('cp_remote_token') ?? '';
+    final username = prefs.getString('cp_remote_username') ?? '';
     setState(() {
-      if (url.isNotEmpty && token.isNotEmpty) {
-        _savedConfig = ServerConfig(baseUrl: url, port: port, token: token);
+      if (url.isNotEmpty && token.isNotEmpty && username.trim().isNotEmpty) {
+        _savedConfig = ServerConfig(
+          baseUrl: url,
+          port: port,
+          token: token,
+          username: username.trim(),
+        );
       }
       _loaded = true;
     });
