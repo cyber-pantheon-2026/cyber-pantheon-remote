@@ -231,8 +231,9 @@ jobs:
       - name: Apply Cute Gemini App Icon (iOS AppIcon.appiconset)
         working-directory: app
         run: |
-          python3 -m pip install --quiet pillow
-          python3 ../scripts/apply_app_icons.py
+          python3 -m venv /tmp/icon-venv
+          /tmp/icon-venv/bin/pip install --quiet pillow
+          /tmp/icon-venv/bin/python ../scripts/apply_app_icons.py
       - name: Install Flutter dependencies
         working-directory: app
         run: flutter pub get
