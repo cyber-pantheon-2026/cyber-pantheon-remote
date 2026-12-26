@@ -156,7 +156,7 @@ function createRemoteServer({
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, X-Remote-Token, X-Remote-Username, X-Remote-Check-Unique'
+      'Content-Type, Authorization, X-Remote-Token, X-Remote-Username, X-Remote-Check-Unique, X-Remote-Refresh-Quota'
     );
 
     if (req.method === 'OPTIONS') {
@@ -173,7 +173,7 @@ function createRemoteServer({
       sendJson(res, 200, {
         ok: true,
         service: 'cyber-pantheon-remote',
-        version: '1.1.0',
+        version: '1.2.0',
         wsClients: activeClients.size,
       });
       return;
@@ -216,6 +216,20 @@ function createRemoteServer({
     }
 
     if (req.method === 'GET' && pathname === '/api/status') {
+      const forceQuota =
+        req.headers['x-remote-refresh-quota'] === '1' ||
+        parsedUrl.searchParams.get('refreshQuota') === '1';
+      if (typeof store.refreshQuota === 'function') {
+        const shouldAwait = forceQuota || (typeof store.hasFreshQuota === 'function' && !store.hasFreshQuota());
+        if (shouldAwait) {
+          await Promise.race([
+            store.refreshQuota({ force: forceQuota }),
+            new Promise((resolve) => setTimeout(resolve, 4500)),
+          ]);
+        } else {
+          void store.refreshQuota({ force: false });
+        }
+      }
       sendJson(res, 200, {
         ...store.getStatus(),
         connectedClients: activeClients.size,
@@ -445,6 +459,9 @@ function createRemoteServer({
     if (pollMs > 0) {
       pollTimer = setInterval(() => {
         if (activeClients.size > 0) {
+          if (typeof store.refreshQuota === 'function') {
+            void store.refreshQuota({ force: false });
+          }
           broadcast({
             type: 'status',
             data: { ...store.getStatus(), connectedClients: activeClients.size },

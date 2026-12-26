@@ -307,6 +307,7 @@ class _ConversationScreenState extends State<ConversationScreen> {
                     child: _messages.isEmpty
                         ? ListView(
                             controller: _scrollController,
+                            padding: const EdgeInsets.fromLTRB(14, 14, 14, 24),
                             children: const [
                               SizedBox(height: 80),
                               Center(child: Text('No recent transcript messages.')),
@@ -314,60 +315,64 @@ class _ConversationScreenState extends State<ConversationScreen> {
                           )
                         : ListView.builder(
                             controller: _scrollController,
-                            padding: const EdgeInsets.all(14),
+                            padding: const EdgeInsets.fromLTRB(14, 14, 14, 24),
                             itemCount: _messages.length,
                             itemBuilder: (_, index) => _buildBubble(_messages[index]),
                           ),
                   ),
           ),
           if (_attachments.isNotEmpty) _buildAttachmentPreviewBar(),
-          SafeArea(
-            top: false,
-            child: Container(
-              padding: const EdgeInsets.fromLTRB(8, 8, 10, 10),
-              decoration: const BoxDecoration(
-                color: Color(0xFF171024),
-                border: Border(top: BorderSide(color: Color(0xFF34254D))),
-              ),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  IconButton(
-                    tooltip: 'Attach image',
-                    icon: const Icon(Icons.image_outlined, color: Color(0xFF4FACFE)),
-                    onPressed: _sending ? null : _pickImage,
-                  ),
-                  IconButton(
-                    tooltip: 'Attach file',
-                    icon: const Icon(Icons.attach_file_rounded, color: Color(0xFF8B5CF6)),
-                    onPressed: _sending ? null : _pickFile,
-                  ),
-                  Expanded(
-                    child: TextField(
-                      controller: _promptController,
-                      minLines: 1,
-                      maxLines: 4,
-                      textInputAction: TextInputAction.send,
-                      onSubmitted: (_) => _sendPrompt(),
-                      decoration: const InputDecoration(
-                        hintText: 'Send instruction or attach image/file...',
-                        border: OutlineInputBorder(),
-                        isDense: true,
+          Container(
+            decoration: const BoxDecoration(
+              color: Color(0xFF171024),
+              border: Border(top: BorderSide(color: Color(0xFF34254D))),
+            ),
+            child: SafeArea(
+              top: false,
+              bottom: true,
+              minimum: const EdgeInsets.only(bottom: 8),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(8, 8, 10, 6),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    IconButton(
+                      tooltip: 'Attach image',
+                      icon: const Icon(Icons.image_outlined, color: Color(0xFF4FACFE)),
+                      onPressed: _sending ? null : _pickImage,
+                    ),
+                    IconButton(
+                      tooltip: 'Attach file',
+                      icon: const Icon(Icons.attach_file_rounded, color: Color(0xFF8B5CF6)),
+                      onPressed: _sending ? null : _pickFile,
+                    ),
+                    Expanded(
+                      child: TextField(
+                        controller: _promptController,
+                        minLines: 1,
+                        maxLines: 4,
+                        textInputAction: TextInputAction.send,
+                        onSubmitted: (_) => _sendPrompt(),
+                        decoration: const InputDecoration(
+                          hintText: 'Send instruction or attach image/file...',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  FilledButton(
-                    onPressed: _sending ? null : _sendPrompt,
-                    child: _sending
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.send_rounded, size: 18),
-                  ),
-                ],
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      onPressed: _sending ? null : _sendPrompt,
+                      child: _sending
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.send_rounded, size: 18),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),

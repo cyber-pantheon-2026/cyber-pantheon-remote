@@ -130,6 +130,93 @@ class ConversationItem {
   }
 }
 
+class QuotaWindow {
+  final double remainingFraction;
+  final int remainingPercent;
+  final String? resetTime;
+
+  const QuotaWindow({
+    required this.remainingFraction,
+    required this.remainingPercent,
+    this.resetTime,
+  });
+
+  factory QuotaWindow.fromJson(Map<String, dynamic> json) {
+    final rawFrac = (json['remainingFraction'] as num?)?.toDouble() ??
+        (json['remaining_fraction'] as num?)?.toDouble();
+    final rawPct = (json['remainingPercent'] as num?)?.toInt();
+    final frac = (rawFrac ?? ((rawPct ?? 0) / 100.0)).clamp(0.0, 1.0);
+    final pct = rawPct != null ? rawPct.clamp(0, 100) : (frac * 100).round();
+    final rawReset = (json['resetTime'] ?? json['reset_time']) as String?;
+    return QuotaWindow(
+      remainingFraction: frac,
+      remainingPercent: pct,
+      resetTime: (rawReset != null && rawReset.trim().isNotEmpty)
+          ? rawReset.trim()
+          : null,
+    );
+  }
+}
+
+class QuotaGroup {
+  final String label;
+  final QuotaWindow? fiveHour;
+  final QuotaWindow? weekly;
+
+  const QuotaGroup({
+    required this.label,
+    this.fiveHour,
+    this.weekly,
+  });
+
+  factory QuotaGroup.fromJson(Map<String, dynamic> json, {required String fallbackLabel}) {
+    final raw5h = json['fiveHour'];
+    final rawWk = json['weekly'];
+    return QuotaGroup(
+      label: (json['label'] as String?)?.trim().isNotEmpty == true
+          ? (json['label'] as String).trim()
+          : fallbackLabel,
+      fiveHour: raw5h is Map<String, dynamic> ? QuotaWindow.fromJson(raw5h) : null,
+      weekly: rawWk is Map<String, dynamic> ? QuotaWindow.fromJson(rawWk) : null,
+    );
+  }
+}
+
+class LiveQuotaInfo {
+  final bool available;
+  final String source;
+  final String? reason;
+  final String? fetchedAt;
+  final QuotaGroup? gemini;
+  final QuotaGroup? other;
+
+  const LiveQuotaInfo({
+    required this.available,
+    this.source = 'agy_cli',
+    this.reason,
+    this.fetchedAt,
+    this.gemini,
+    this.other,
+  });
+
+  factory LiveQuotaInfo.fromJson(Map<String, dynamic> json) {
+    final rawGem = json['gemini'];
+    final rawOther = json['other'];
+    return LiveQuotaInfo(
+      available: json['available'] == true,
+      source: (json['source'] as String?) ?? 'agy_cli',
+      reason: json['reason'] as String?,
+      fetchedAt: json['fetchedAt'] as String?,
+      gemini: rawGem is Map<String, dynamic>
+          ? QuotaGroup.fromJson(rawGem, fallbackLabel: 'GEMINI')
+          : null,
+      other: rawOther is Map<String, dynamic>
+          ? QuotaGroup.fromJson(rawOther, fallbackLabel: 'OTHER')
+          : null,
+    );
+  }
+}
+
 class RemoteStatus {
   final String generatedAt;
   final String hostName;
@@ -140,6 +227,7 @@ class RemoteStatus {
   final int cacheReadTokens;
   final int connectedClients;
   final String activeModel;
+  final LiveQuotaInfo? liveQuota;
   final List<ConversationItem> conversations;
 
   const RemoteStatus({
@@ -152,12 +240,14 @@ class RemoteStatus {
     required this.cacheReadTokens,
     this.connectedClients = 0,
     required this.activeModel,
+    this.liveQuota,
     required this.conversations,
   });
 
   factory RemoteStatus.fromJson(Map<String, dynamic> json) {
     final summary = (json['summary'] as Map<String, dynamic>?) ?? const {};
     final quota = (json['quota'] as Map<String, dynamic>?) ?? const {};
+    final rawLive = quota['live'];
     final rawConvs = (json['conversations'] as List<dynamic>?) ?? const [];
     return RemoteStatus(
       generatedAt: (json['generatedAt'] as String?) ?? '',
@@ -169,6 +259,9 @@ class RemoteStatus {
       cacheReadTokens: (summary['totalCacheReadTokens'] as num?)?.toInt() ?? 0,
       connectedClients: (json['connectedClients'] as num?)?.toInt() ?? 0,
       activeModel: (quota['activeModel'] as String?) ?? 'gemini-4-neon-high',
+      liveQuota: rawLive is Map<String, dynamic>
+          ? LiveQuotaInfo.fromJson(rawLive)
+          : null,
       conversations: rawConvs
           .whereType<Map<String, dynamic>>()
           .map(ConversationItem.fromJson)
@@ -213,4 +306,42 @@ String formatRelativeTime(String? iso, {DateTime? now}) {
   if (diff.inHours < 24) return '${diff.inHours}h';
   if (diff.inDays < 30) return '${diff.inDays}d';
   return '${(diff.inDays / 30).floor()}mo';
+}
+
+String _twoDigits(int v) => v.toString().padLeft(2, '0');
+
+/// Formats a quota reset ISO timestamp into a compact countdown + clock string:
+/// - null/empty -> "Not started"
+/// - >= 1 day   -> "6d 3h (01/01, 19:57)"
+/// - < 1 day    -> "4h 44m (21:26)"
+String formatQuotaReset(
+  String? iso, {
+  DateTime? now,
+  bool useLocalTime = true,
+}) {
+  if (iso == null || iso.trim().isEmpty) return 'Not started';
+  final parsed = DateTime.tryParse(iso.trim());
+  if (parsed == null) return 'Not started';
+
+  final target = useLocalTime ? parsed.toLocal() : parsed.toUtc();
+  final ref = now != null
+      ? (useLocalTime ? now.toLocal() : now.toUtc())
+      : (useLocalTime ? DateTime.now() : DateTime.now().toUtc());
+
+  final diff = target.difference(ref);
+  if (diff.isNegative || diff.inSeconds <= 0) return 'Refreshing...';
+
+  final hhmm = '${_twoDigits(target.hour)}:${_twoDigits(target.minute)}';
+  if (diff.inDays >= 1) {
+    final days = diff.inDays;
+    final hours = diff.inHours % 24;
+    final mmdd = '${_twoDigits(target.month)}/${_twoDigits(target.day)}';
+    return '${days}d ${hours}h ($mmdd, $hhmm)';
+  }
+  final hours = diff.inHours;
+  final mins = diff.inMinutes % 60;
+  if (hours > 0) {
+    return '${hours}h ${mins}m ($hhmm)';
+  }
+  return '${mins}m ($hhmm)';
 }

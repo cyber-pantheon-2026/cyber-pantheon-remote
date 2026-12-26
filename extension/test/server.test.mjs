@@ -8,10 +8,10 @@ import WebSocket from 'ws';
 import storeMod from '../src/antigravityStore.js';
 import serverMod from '../src/remoteServer.js';
 
-const { createAntigravityStore } = storeMod;
+const { createAntigravityStore, parseAgyUsagePayload } = storeMod;
 const { createRemoteServer } = serverMod;
 
-describe('Cyber Pantheon Remote Extension Server v1.1.0', () => {
+describe('Cyber Pantheon Remote Extension Server v1.2.0', () => {
   let tmpDir;
   let srv;
   let baseUrl;
@@ -19,6 +19,7 @@ describe('Cyber Pantheon Remote Extension Server v1.1.0', () => {
   const TOKEN = 'test-secret-token-48731';
   const sentCalls = [];
   let clientChangeEvents = 0;
+  let quotaFetchCount = 0;
 
   before(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cp-remote-test-'));
@@ -70,6 +71,44 @@ describe('Cyber Pantheon Remote Extension Server v1.1.0', () => {
     const store = createAntigravityStore({
       dbPath,
       brainDir,
+      autoWarmQuota: false,
+      fetchQuota: async () => {
+        quotaFetchCount++;
+        return {
+          status: 'SUCCESS',
+          command: {
+            name: 'usage',
+            data: {
+              groups: [
+                {
+                  name: 'Gemini Models',
+                  buckets: [
+                    {
+                      id: 'gemini-5h',
+                      window: '5h',
+                      remaining_fraction: quotaFetchCount > 1 ? 0.91 : 0.93,
+                      reset_time: '2026-12-26T13:26:00Z',
+                    },
+                    {
+                      id: 'gemini-weekly',
+                      window: 'weekly',
+                      remaining_fraction: 0.84,
+                      reset_time: '2027-01-01T11:57:36Z',
+                    },
+                  ],
+                },
+                {
+                  name: 'Claude and GPT models',
+                  buckets: [
+                    { id: '3p-5h', window: '5h', remaining_fraction: 1 },
+                    { id: '3p-weekly', window: 'weekly', remaining_fraction: 1 },
+                  ],
+                },
+              ],
+            },
+          },
+        };
+      },
       onSend: async (cid, text) => {
         sentCalls.push({ cid, text });
         return { ok: true, status: 200, conversationId: cid, delivered: true };
@@ -96,12 +135,12 @@ describe('Cyber Pantheon Remote Extension Server v1.1.0', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('GET /health succeeds without authentication and reports v1.1.0', async () => {
+  it('GET /health succeeds without authentication and reports v1.2.0', async () => {
     const r = await fetch(`${baseUrl}/health`);
     assert.equal(r.status, 200);
     const j = await r.json();
     assert.equal(j.ok, true);
-    assert.equal(j.version, '1.1.0');
+    assert.equal(j.version, '1.2.0');
   });
 
   it('rejects missing token (401) and missing username (400 USERNAME_REQUIRED)', async () => {
@@ -238,5 +277,48 @@ describe('Cyber Pantheon Remote Extension Server v1.1.0', () => {
       }),
     });
     assert.equal(r413.status, 413);
+  });
+
+  it('GET /api/status returns live Gemini/Other 5h & Weekly quota and supports refreshQuota=1 + graceful fallback', async () => {
+    const headers = {
+      Authorization: `Bearer ${TOKEN}`,
+      'X-Remote-Username': 'QuotaWatcher',
+    };
+    const r1 = await fetch(`${baseUrl}/api/status`, { headers });
+    assert.equal(r1.status, 200);
+    const j1 = await r1.json();
+    assert.equal(j1.quota.live.available, true);
+    assert.equal(j1.quota.live.gemini.fiveHour.remainingPercent, 93);
+    assert.equal(j1.quota.live.gemini.fiveHour.resetTime, '2026-12-26T13:26:00Z');
+    assert.equal(j1.quota.live.gemini.weekly.remainingPercent, 84);
+    assert.equal(j1.quota.live.other.fiveHour.remainingPercent, 100);
+    assert.equal(j1.quota.live.other.fiveHour.resetTime, null);
+    assert.equal(j1.quota.live.other.weekly.remainingPercent, 100);
+
+    // Force refresh triggers fresh fetch (93% -> 91%)
+    const r2 = await fetch(`${baseUrl}/api/status?refreshQuota=1`, { headers });
+    assert.equal(r2.status, 200);
+    const j2 = await r2.json();
+    assert.equal(j2.quota.live.gemini.fiveHour.remainingPercent, 91);
+
+    // Malformed / unavailable payload degrades gracefully
+    const bad = parseAgyUsagePayload({ status: 'ERROR' });
+    assert.equal(bad.available, false);
+    assert.equal(bad.gemini, null);
+
+    // Store with failing fetcher never breaks getStatus()
+    const offlineStore = createAntigravityStore({
+      dbPath: path.join(tmpDir, 'nonexistent.db'),
+      brainDir: path.join(tmpDir, 'brain'),
+      autoWarmQuota: false,
+      fetchQuota: async () => {
+        throw new Error('CLI offline');
+      },
+    });
+    await offlineStore.refreshQuota({ force: true });
+    const offlineStatus = offlineStore.getStatus();
+    assert.equal(offlineStatus.ok, true);
+    assert.equal(offlineStatus.quota.live.available, false);
+    assert.match(offlineStatus.quota.live.reason, /CLI offline/);
   });
 });

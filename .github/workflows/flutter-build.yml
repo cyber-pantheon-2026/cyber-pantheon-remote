@@ -288,13 +288,14 @@ jobs:
             Direct-connection remote control suite for **Antigravity IDE** (LAN IP / DDNS + Router Port Forwarding, default port `48731`, zero relay servers).
 
             ### What's New in ${{ github.ref_name }}
-            - **Custom Cute Gemini App Icon**: Replaced default Flutter logo across Android Legacy (`mipmap-*`), Android Adaptive Icon (API 26+, `#150D2E`), iOS `AppIcon.appiconset`, and Google Play Store (`app_icon_512.png`).
-            - **Google Play App Bundle (`.aab`)**: Official `applicationId` (`io.github.cyberpantheon2026.remote`) + Play Store release signing pipeline + `PLAY_STORE_LISTING_GUIDE.md`.
+            - **Live Quota Card (Home Dashboard)**: Real-time dual-column `GEMINI` & `OTHER` (`5h` & `Weekly` remaining % + color progress bars + reset countdowns) powered by Antigravity `agy usage --json` with graceful fallback and pull-to-refresh.
+            - **Android Bottom System UI Padding Fix**: Added `MediaQuery.paddingOf(context).bottom + 40` bottom scroll clearance on Home Dashboard plus edge-to-edge `SafeArea` fixes across Chat and Connect screens so the Android 3-button / gesture navigation bar never overlaps the last conversation or input bar.
+            - **Custom Cute Gemini App Icon & Google Play `.aab`**: Preserves Android Legacy/Adaptive + iOS AppIcon and Play Store `.aab` signing (`io.github.cyberpantheon2026.remote`).
 
             ### Included Assets
             - **`cyber-pantheon-remote-android.aab`** — Google Play Store Android App Bundle (`io.github.cyberpantheon2026.remote`)
             - **`cyber-pantheon-remote-android.apk`** — Direct-install Android APK (with Cute Gemini launcher icon)
-            - **`cyber-pantheon-remote-1.1.0.vsix`** — Antigravity IDE / VS Code extension
+            - **`cyber-pantheon-remote-1.2.0.vsix`** — Antigravity IDE / VS Code extension (v1.2.0 with Live Quota API)
           files: |
             dist/cyber-pantheon-remote-android.aab
             dist/cyber-pantheon-remote-android.apk

@@ -3,10 +3,213 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFile, execFileSync } = require('node:child_process');
 
 const LIVE_ACTIVITY_WINDOW_MS = 10_000;
+const DEFAULT_QUOTA_TTL_MS = 60_000;
+const QUOTA_EXEC_TIMEOUT_MS = 8_000;
 const usageCache = new Map();
+
+function clampFraction(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return 0;
+  return Math.max(0, Math.min(1, num));
+}
+
+function resolveAgyBinary(overrideBin) {
+  if (overrideBin && typeof overrideBin === 'string') return overrideBin;
+  const envBin = (process.env.AGY_BIN || '').trim();
+  if (envBin) return envBin;
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  const home = os.homedir();
+  const candidates = [
+    path.join(home, '.local', 'bin', `agy${ext}`),
+    path.join(home, '.gemini', 'antigravity', 'bin', `agy${ext}`),
+    `/usr/local/bin/agy${ext}`,
+    `/opt/homebrew/bin/agy${ext}`,
+  ];
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c)) return c;
+    } catch {
+      // Ignore permission errors
+    }
+  }
+  return `agy${ext}`;
+}
+
+function normalizeBucket(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const rawFrac =
+    raw.remaining_fraction ??
+    raw.remainingFraction ??
+    (typeof raw.remainingPercent === 'number' ? raw.remainingPercent / 100 : undefined);
+  if (rawFrac === undefined || rawFrac === null || !Number.isFinite(Number(rawFrac))) {
+    return null;
+  }
+  const fraction = clampFraction(rawFrac);
+  const rawReset = raw.reset_time ?? raw.resetTime ?? null;
+  const resetTime = typeof rawReset === 'string' && rawReset.trim() ? rawReset.trim() : null;
+  return {
+    remainingFraction: fraction,
+    remainingPercent: Math.round(fraction * 100),
+    resetTime,
+  };
+}
+
+function extractGroupBuckets(group) {
+  const buckets = Array.isArray(group?.buckets) ? group.buckets : [];
+  let fiveHour = null;
+  let weekly = null;
+  for (const b of buckets) {
+    const win = String(b?.window || '').toLowerCase();
+    const id = String(b?.id || '').toLowerCase();
+    const name = String(b?.name || '').toLowerCase();
+    if (win === '5h' || id.includes('5h') || name.includes('five hour') || name.includes('5-hour')) {
+      fiveHour = normalizeBucket(b);
+    } else if (win === 'weekly' || id.includes('weekly') || name.includes('weekly')) {
+      weekly = normalizeBucket(b);
+    }
+  }
+  return { fiveHour, weekly };
+}
+
+function parseAgyUsagePayload(payload, fetchedAt = new Date().toISOString()) {
+  if (!payload || typeof payload !== 'object') {
+    return {
+      available: false,
+      source: 'agy_cli',
+      reason: 'Empty quota payload',
+      fetchedAt,
+      gemini: null,
+      other: null,
+    };
+  }
+
+  const groups =
+    payload?.command?.data?.groups ||
+    payload?.data?.groups ||
+    payload?.groups ||
+    [];
+
+  if (!Array.isArray(groups) || groups.length === 0) {
+    return {
+      available: false,
+      source: 'agy_cli',
+      reason: 'No quota groups returned by agy usage',
+      fetchedAt,
+      gemini: null,
+      other: null,
+    };
+  }
+
+  let geminiGroup = null;
+  let otherGroup = null;
+
+  for (const g of groups) {
+    const name = String(g?.name || '').toLowerCase();
+    const bucketIds = Array.isArray(g?.buckets)
+      ? g.buckets.map((b) => String(b?.id || '').toLowerCase()).join(',')
+      : '';
+    if (name.includes('gemini') || bucketIds.includes('gemini')) {
+      geminiGroup = g;
+    } else if (
+      name.includes('claude') ||
+      name.includes('gpt') ||
+      name.includes('other') ||
+      bucketIds.includes('3p')
+    ) {
+      otherGroup = g;
+    }
+  }
+
+  const geminiBuckets = geminiGroup ? extractGroupBuckets(geminiGroup) : { fiveHour: null, weekly: null };
+  const otherBuckets = otherGroup ? extractGroupBuckets(otherGroup) : { fiveHour: null, weekly: null };
+  const hasAny = Boolean(
+    geminiBuckets.fiveHour || geminiBuckets.weekly || otherBuckets.fiveHour || otherBuckets.weekly
+  );
+
+  if (!hasAny) {
+    return {
+      available: false,
+      source: 'agy_cli',
+      reason: 'Quota buckets missing in response',
+      fetchedAt,
+      gemini: null,
+      other: null,
+    };
+  }
+
+  return {
+    available: true,
+    source: 'agy_cli',
+    fetchedAt,
+    gemini: {
+      label: 'GEMINI',
+      fiveHour: geminiBuckets.fiveHour,
+      weekly: geminiBuckets.weekly,
+    },
+    other: {
+      label: 'OTHER',
+      fiveHour: otherBuckets.fiveHour,
+      weekly: otherBuckets.weekly,
+    },
+  };
+}
+
+function fetchQuotaViaAgyCli(agyBin) {
+  return new Promise((resolve) => {
+    const fetchedAt = new Date().toISOString();
+    execFile(
+      agyBin,
+      ['usage', '--json'],
+      {
+        encoding: 'utf8',
+        timeout: QUOTA_EXEC_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024,
+      },
+      (err, stdout) => {
+        if (err) {
+          resolve({
+            available: false,
+            source: 'agy_cli',
+            reason: err.code === 'ENOENT' ? 'agy CLI not found on host' : `agy usage failed (${err.code || err.message})`,
+            fetchedAt,
+            gemini: null,
+            other: null,
+          });
+          return;
+        }
+        const trimmed = String(stdout || '').trim();
+        const jsonStart = trimmed.indexOf('{');
+        if (jsonStart < 0) {
+          resolve({
+            available: false,
+            source: 'agy_cli',
+            reason: 'Non-JSON output from agy usage',
+            fetchedAt,
+            gemini: null,
+            other: null,
+          });
+          return;
+        }
+        try {
+          const parsed = JSON.parse(trimmed.slice(jsonStart));
+          resolve(parseAgyUsagePayload(parsed, fetchedAt));
+        } catch {
+          resolve({
+            available: false,
+            source: 'agy_cli',
+            reason: 'Malformed JSON from agy usage',
+            fetchedAt,
+            gemini: null,
+            other: null,
+          });
+        }
+      }
+    );
+  });
+}
 
 function resolveDataPaths(overrides = {}) {
   const dataDir = overrides.dataDir || path.join(os.homedir(), '.gemini', 'antigravity');
@@ -235,6 +438,71 @@ function normalizeState(rawStatus, isLive) {
 
 function createAntigravityStore(overrides = {}) {
   const paths = resolveDataPaths(overrides);
+  const quotaTtlMs =
+    typeof overrides.quotaTtlMs === 'number' && overrides.quotaTtlMs >= 0
+      ? overrides.quotaTtlMs
+      : DEFAULT_QUOTA_TTL_MS;
+  const agyBin = resolveAgyBinary(overrides.agyBin);
+  const quotaFetcher =
+    typeof overrides.fetchQuota === 'function'
+      ? overrides.fetchQuota
+      : () => fetchQuotaViaAgyCli(agyBin);
+
+  let cachedLiveQuota = null;
+  let lastQuotaFetchMs = 0;
+  let inFlightQuota = null;
+
+  async function refreshQuota({ force = false } = {}) {
+    const now = Date.now();
+    if (!force && cachedLiveQuota && now - lastQuotaFetchMs < quotaTtlMs) {
+      return cachedLiveQuota;
+    }
+    if (inFlightQuota) {
+      return inFlightQuota;
+    }
+    inFlightQuota = (async () => {
+      try {
+        const result = await quotaFetcher();
+        if (result && typeof result === 'object') {
+          // If caller passed raw agy JSON, normalize it automatically
+          const normalized =
+            typeof result.available === 'boolean'
+              ? result
+              : parseAgyUsagePayload(result, new Date().toISOString());
+          if (normalized.available || !cachedLiveQuota || force) {
+            cachedLiveQuota = normalized;
+          }
+          lastQuotaFetchMs = Date.now();
+          return cachedLiveQuota;
+        }
+      } catch (err) {
+        if (!cachedLiveQuota || force) {
+          cachedLiveQuota = {
+            available: false,
+            source: 'agy_cli',
+            reason: err?.message || 'Quota fetch error',
+            fetchedAt: new Date().toISOString(),
+            gemini: null,
+            other: null,
+          };
+          lastQuotaFetchMs = Date.now();
+        }
+      } finally {
+        inFlightQuota = null;
+      }
+      return cachedLiveQuota;
+    })();
+    return inFlightQuota;
+  }
+
+  function hasFreshQuota() {
+    return Boolean(cachedLiveQuota && Date.now() - lastQuotaFetchMs < quotaTtlMs);
+  }
+
+  // Warm quota cache asynchronously on startup unless disabled in tests
+  if (overrides.autoWarmQuota !== false) {
+    void refreshQuota({ force: false });
+  }
 
   function getStatus() {
     const nowMs = Date.now();
@@ -303,6 +571,14 @@ function createAntigravityStore(overrides = {}) {
         totalTokensTracked: totalInputTokens + totalOutputTokens,
         cacheReadTokensTracked: totalCacheReadTokens,
         source: fs.existsSync(paths.dbPath) ? 'local_sqlite+transcript' : 'offline',
+        live: cachedLiveQuota || {
+          available: false,
+          source: 'agy_cli',
+          reason: 'Loading quota...',
+          fetchedAt: null,
+          gemini: null,
+          other: null,
+        },
       },
       workspaces: Array.from(workspaceCounts.values()).sort((a, b) => b.count - a.count),
       conversations,
@@ -368,10 +644,14 @@ function createAntigravityStore(overrides = {}) {
     getStatus,
     getConversationDetail,
     sendConversationMessage,
+    refreshQuota,
+    hasFreshQuota,
   };
 }
 
 module.exports = {
   createAntigravityStore,
   resolveDataPaths,
+  parseAgyUsagePayload,
+  resolveAgyBinary,
 };

@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import '../models/remote_models.dart';
 import '../services/remote_api.dart';
+import '../widgets/live_quota_card.dart';
 import 'connect_screen.dart';
 import 'conversation_screen.dart';
 
@@ -21,8 +22,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
   late final RemoteApiClient _api;
   WebSocketChannel? _channel;
   StreamSubscription<dynamic>? _wsSub;
+  Timer? _quotaTimer;
   RemoteStatus? _status;
   bool _loading = true;
+  bool _quotaRefreshing = false;
   bool _wsConnected = false;
   bool _navigatedOut = false;
   String? _error;
@@ -31,12 +34,18 @@ class _DashboardScreenState extends State<DashboardScreen> {
   void initState() {
     super.initState();
     _api = RemoteApiClient(widget.config);
-    _refresh();
+    _refresh(refreshQuota: true);
     _connectWs();
+    _quotaTimer = Timer.periodic(const Duration(seconds: 60), (_) {
+      if (mounted && !_navigatedOut) {
+        _refresh(refreshQuota: true, silent: true);
+      }
+    });
   }
 
   @override
   void dispose() {
+    _quotaTimer?.cancel();
     _wsSub?.cancel();
     _channel?.sink.close();
     super.dispose();
@@ -63,17 +72,21 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
-  Future<void> _refresh() async {
+  Future<void> _refresh({bool refreshQuota = false, bool silent = false}) async {
     setState(() {
-      _loading = _status == null;
-      _error = null;
+      if (!silent) {
+        _loading = _status == null;
+        _error = null;
+      }
+      if (refreshQuota) _quotaRefreshing = true;
     });
     try {
-      final status = await _api.fetchStatus();
+      final status = await _api.fetchStatus(refreshQuota: refreshQuota);
       if (!mounted) return;
       setState(() {
         _status = status;
         _loading = false;
+        _quotaRefreshing = false;
       });
     } on RemoteApiException catch (err) {
       if (!mounted) return;
@@ -82,14 +95,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
         return;
       }
       setState(() {
-        _error = err.message;
+        if (!silent) _error = err.message;
         _loading = false;
+        _quotaRefreshing = false;
       });
     } catch (err) {
       if (!mounted) return;
       setState(() {
-        _error = err.toString().replaceFirst('Exception: ', '');
+        if (!silent) _error = err.toString().replaceFirst('Exception: ', '');
         _loading = false;
+        _quotaRefreshing = false;
       });
     }
   }
@@ -198,7 +213,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           IconButton(
             tooltip: 'Refresh',
             icon: const Icon(Icons.refresh),
-            onPressed: _refresh,
+            onPressed: () => _refresh(refreshQuota: true),
           ),
           IconButton(
             tooltip: 'Disconnect & Settings',
@@ -210,9 +225,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : RefreshIndicator(
-              onRefresh: _refresh,
+              onRefresh: () => _refresh(refreshQuota: true),
               child: ListView(
-                padding: const EdgeInsets.all(14),
+                padding: EdgeInsets.fromLTRB(
+                  14,
+                  14,
+                  14,
+                  MediaQuery.paddingOf(context).bottom + 40,
+                ),
                 children: [
                   if (_error != null)
                     Card(
@@ -225,7 +245,15 @@ class _DashboardScreenState extends State<DashboardScreen> {
                         ),
                       ),
                     ),
-                  if (status != null) _buildTelemetryCard(status),
+                  if (status != null) ...[
+                    LiveQuotaCard(
+                      quota: status.liveQuota,
+                      refreshing: _quotaRefreshing,
+                      onRefresh: () => _refresh(refreshQuota: true, silent: true),
+                    ),
+                    const SizedBox(height: 10),
+                    _buildTelemetryCard(status),
+                  ],
                   const SizedBox(height: 14),
                   if (pinnedConvs.isNotEmpty) ...[
                     _buildSectionHeader(

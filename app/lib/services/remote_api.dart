@@ -19,11 +19,16 @@ class RemoteApiClient {
 
   const RemoteApiClient(this.config);
 
-  Map<String, String> _headers({bool checkUnique = false}) => {
+  Map<String, String> _headers({
+    bool checkUnique = false,
+    bool refreshQuota = false,
+  }) =>
+      {
         'Authorization': 'Bearer ${config.token}',
         'X-Remote-Username': config.username.trim(),
         'Content-Type': 'application/json',
         if (checkUnique) 'X-Remote-Check-Unique': '1',
+        if (refreshQuota) 'X-Remote-Refresh-Quota': '1',
       };
 
   Future<bool> checkHealth() async {
@@ -34,11 +39,21 @@ class RemoteApiClient {
     return data['ok'] == true;
   }
 
-  Future<RemoteStatus> fetchStatus({bool checkUnique = false}) async {
-    final uri = Uri.parse('${config.resolvedHttpBase}/api/status');
+  Future<RemoteStatus> fetchStatus({
+    bool checkUnique = false,
+    bool refreshQuota = false,
+  }) async {
+    final query = refreshQuota ? '?refreshQuota=1' : '';
+    final uri = Uri.parse('${config.resolvedHttpBase}/api/status$query');
     final resp = await http
-        .get(uri, headers: _headers(checkUnique: checkUnique))
-        .timeout(const Duration(seconds: 8));
+        .get(
+          uri,
+          headers: _headers(
+            checkUnique: checkUnique,
+            refreshQuota: refreshQuota,
+          ),
+        )
+        .timeout(const Duration(seconds: 10));
     if (resp.statusCode == 401) {
       throw const RemoteApiException(
         'UNAUTHORIZED',
