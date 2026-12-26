@@ -33,7 +33,7 @@ jobs:
           path: extension/cyber-pantheon-remote-*.vsix
 
   flutter-android:
-    name: Flutter Analyze, Test & Android APK
+    name: Flutter Analyze, Test, Android APK & Play AAB
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -41,12 +41,39 @@ jobs:
         with:
           channel: stable
           cache: true
-      - name: Scaffold Android platform files
+      - name: Configure Android Release Keystore (if secrets present)
+        id: signing
+        working-directory: app
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            mkdir -p android/app
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/upload-keystore.jks
+            cat > android/key.properties <<EOF
+          storePassword=$ANDROID_KEYSTORE_PASSWORD
+          keyPassword=$ANDROID_KEY_PASSWORD
+          keyAlias=$ANDROID_KEY_ALIAS
+          storeFile=upload-keystore.jks
+          EOF
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Release keystore configured from GitHub Secrets."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "Release keystore secrets not set; safely falling back to debug signing for CI validation."
+          fi
+      - name: Scaffold Android platform files, Play applicationId, signing & launcher icon
         working-directory: app
         run: |
-          flutter create --platforms=android --org io.github.cyberpantheon --project-name cyber_pantheon_remote_app .
+          flutter create --platforms=android --org io.github.cyberpantheon2026 --project-name cyber_pantheon_remote_app .
           python3 - <<'PY'
+          import re
           from pathlib import Path
+
+          # 1. AndroidManifest.xml: permissions + LAN cleartext HTTP + app label
           manifest = Path('android/app/src/main/AndroidManifest.xml')
           txt = manifest.read_text(encoding='utf-8')
           perms = [
@@ -63,8 +90,93 @@ jobs:
                   '<application\n        android:usesCleartextTraffic="true"',
                   1,
               )
+          txt = re.sub(r'android:label="[^"]*"', 'android:label="Cyber Pantheon Remote"', txt, count=1)
           manifest.write_text(txt, encoding='utf-8')
+
+          # 2. build.gradle.kts (or build.gradle): official applicationId, targetSdk >= 35, release signingConfigs
+          gradle_kts = Path('android/app/build.gradle.kts')
+          gradle_groovy = Path('android/app/build.gradle')
+          if gradle_kts.exists():
+              g = gradle_kts.read_text(encoding='utf-8')
+              # Add Properties import & key.properties loader at top
+              loader = (
+                  "import java.util.Properties\n"
+                  "import java.io.FileInputStream\n\n"
+                  "val keystoreProperties = Properties()\n"
+                  "val keystorePropertiesFile = rootProject.file(\"key.properties\")\n"
+                  "if (keystorePropertiesFile.exists()) {\n"
+                  "    keystoreProperties.load(FileInputStream(keystorePropertiesFile))\n"
+                  "}\n\n"
+              )
+              if 'keystoreProperties' not in g:
+                  g = loader + g
+              g = re.sub(
+                  r'applicationId\s*=\s*"[^"]+"',
+                  'applicationId = "io.github.cyberpantheon2026.remote"',
+                  g,
+              )
+              g = re.sub(
+                  r'targetSdk\s*=\s*flutter\.targetSdkVersion',
+                  'targetSdk = maxOf(35, flutter.targetSdkVersion)',
+                  g,
+              )
+              signing_block = """    signingConfigs {
+                  create("release") {
+                      if (keystorePropertiesFile.exists()) {
+                          keyAlias = keystoreProperties.getProperty("keyAlias")
+                          keyPassword = keystoreProperties.getProperty("keyPassword")
+                          storeFile = file(keystoreProperties.getProperty("storeFile"))
+                          storePassword = keystoreProperties.getProperty("storePassword")
+                      }
+                  }
+              }
+
+              buildTypes {"""
+              if 'create("release")' not in g:
+                  g = g.replace('    buildTypes {', signing_block, 1)
+              g = g.replace(
+                  'signingConfig = signingConfigs.getByName("debug")',
+                  'signingConfig = if (keystorePropertiesFile.exists()) signingConfigs.getByName("release") else signingConfigs.getByName("debug")',
+              )
+              gradle_kts.write_text(g, encoding='utf-8')
+              print('Patched android/app/build.gradle.kts for Play Store applicationId & signing.')
+          elif gradle_groovy.exists():
+              g = gradle_groovy.read_text(encoding='utf-8')
+              g = re.sub(
+                  r'applicationId\s*=?\s*["\'][^"\']+["\']',
+                  'applicationId = "io.github.cyberpantheon2026.remote"',
+                  g,
+              )
+              gradle_groovy.write_text(g, encoding='utf-8')
+              print('Patched android/app/build.gradle for Play Store applicationId.')
           PY
+      - name: Apply custom Launcher Icon (if store/google_play/app_icon_512.png exists)
+        working-directory: app
+        run: |
+          if [ -f "../store/google_play/app_icon_512.png" ]; then
+            python3 -m pip install --quiet pillow
+            python3 - <<'PY'
+            from pathlib import Path
+            from PIL import Image
+            src = Path('../store/google_play/app_icon_512.png')
+            sizes = {
+                'mipmap-mdpi': 48,
+                'mipmap-hdpi': 72,
+                'mipmap-xhdpi': 96,
+                'mipmap-xxhdpi': 144,
+                'mipmap-xxxhdpi': 192,
+            }
+            with Image.open(src) as im:
+                im = im.convert('RGBA')
+                for folder, px in sizes.items():
+                    dst = Path('android/app/src/main/res') / folder / 'ic_launcher.png'
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    im.resize((px, px), Image.Resampling.LANCZOS).save(dst, 'PNG')
+            print('Applied custom app_icon_512.png to Android mipmap-* launcher icons!')
+            PY
+          else
+            echo "store/google_play/app_icon_512.png not found yet; keeping default Flutter launcher icon."
+          fi
       - name: Install Flutter dependencies
         working-directory: app
         run: flutter pub get
@@ -74,16 +186,24 @@ jobs:
       - name: Run Flutter unit & widget tests
         working-directory: app
         run: flutter test
-      - name: Build Android Release APK
+      - name: Build Android Release APK & Google Play App Bundle (.aab)
         working-directory: app
         run: |
           flutter build apk --release
           cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/cyber-pantheon-remote-android.apk
+          flutter build appbundle --release
+          cp build/app/outputs/bundle/release/app-release.aab build/app/outputs/bundle/release/cyber-pantheon-remote-android.aab
+          ls -lh build/app/outputs/flutter-apk/cyber-pantheon-remote-android.apk build/app/outputs/bundle/release/cyber-pantheon-remote-android.aab
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: cyber-pantheon-remote-android-apk
           path: app/build/app/outputs/flutter-apk/cyber-pantheon-remote-android.apk
+      - name: Upload Android Play AAB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cyber-pantheon-remote-android-aab
+          path: app/build/app/outputs/bundle/release/cyber-pantheon-remote-android.aab
 
   flutter-ios:
     name: Flutter iOS Build (No Codesign)
@@ -97,7 +217,7 @@ jobs:
       - name: Scaffold iOS platform files
         working-directory: app
         run: |
-          flutter create --platforms=ios --org io.github.cyberpantheon --project-name cyber_pantheon_remote_app .
+          flutter create --platforms=ios --org io.github.cyberpantheon2026 --project-name cyber_pantheon_remote_app .
           python3 - <<'PY'
           import re
           from pathlib import Path
@@ -170,6 +290,10 @@ jobs:
           path: dist/
       - uses: actions/download-artifact@v4
         with:
+          name: cyber-pantheon-remote-android-aab
+          path: dist/
+      - uses: actions/download-artifact@v4
+        with:
           name: cyber-pantheon-remote-vsix
           path: dist/
       - name: List release assets
@@ -184,16 +308,11 @@ jobs:
 
             Direct-connection remote control suite for **Antigravity IDE** (LAN IP / DDNS + Router Port Forwarding, default port `48731`, zero relay servers).
 
-            ### What's New in v1.1.0
-            - **Markdown Rendering**: Rich dark-theme Markdown bubbles with code blocks, lists, and clickable `conversation://` links.
-            - **Auto-Scroll to Latest**: Conversations open directly at the latest message and smoothly follow new messages.
-            - **Image & File Upload**: Attach screenshots or files (up to 15 MB) straight from your phone into the conversation's `.user_uploaded/` folder.
-            - **Mandatory Unique Username & Host Kick**: Enforces unique online usernames (`409` / WS `4009`) and adds a live **Connected Clients (N)** panel with one-click **Kick** (`4010`) in the IDE sidebar.
-            - **Pinned & Projects Sidebar Layout**: Mirrors Antigravity desktop with top **Pinned** conversations and collapsible **Projects** folders.
-
             ### Included Assets
-            - **`cyber-pantheon-remote-android.apk`** — Flutter Android companion app
+            - **`cyber-pantheon-remote-android.aab`** — Google Play Store Android App Bundle (`io.github.cyberpantheon2026.remote`)
+            - **`cyber-pantheon-remote-android.apk`** — Direct-install Android APK
             - **`cyber-pantheon-remote-1.1.0.vsix`** — Antigravity IDE / VS Code extension
           files: |
+            dist/cyber-pantheon-remote-android.aab
             dist/cyber-pantheon-remote-android.apk
             dist/cyber-pantheon-remote-*.vsix
