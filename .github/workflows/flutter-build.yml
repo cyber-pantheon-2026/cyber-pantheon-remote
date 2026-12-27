@@ -292,10 +292,13 @@ jobs:
             Direct-connection remote control suite for **Antigravity IDE** (LAN IP / DDNS + Router Port Forwarding, default port `48731`, zero relay servers).
 
             ### What's New in ${{ github.ref_name }}
-            - **Zero Hardcoded LAN IP (Play Store Ready)**: Removed all default developer LAN IP literals; fresh installs start with a clean empty Server IP/URL field (`192.168.x.x or host:port` hint only).
-            - **Local Key-Value Saved Hosts (`IP Address ↔ Token`)**: Persistent `SharedPreferences` connection book mapping each host/IP to its Port, Bearer Token, and optional label (auto-saved on successful connection, manual Save / Edit / Delete, and 1-tap auto-fill).
-            - **High-Concurrency LAN Scanner (`Scan LAN`)**: Non-blocking `/24` Wi-Fi subnet scanner via Dart `NetworkInterface.list()` with live progress bar & cancellation; fingerprints active **Cyber Pantheon Remote Servers** via `/health` (pinned at top with `Remote Server 已就緒` badge), lists active LAN peers, and 1-tap fills both IP and any matching saved Token!
-            - **New Terminal `>_` Developer App Icon**: Rebuilt Android Legacy + Adaptive API 26+ (`#0B0F1F` background + 66% safe-zone foreground), iOS `AppIcon.appiconset`, and `512×512` Google Play Store icon.
+            - **Clean Minimal Connect Screen**: Removed all embedded host cards, LAN panels, and extra save buttons from the main login screen; placed sleek icon-only triggers beside `Server IP / URL` and `Bearer Access Token`.
+            - **Dual Modal Popups + Second-Layer Add KV**:
+              - **IP Picker Modal**: Tab 1 `已保存 (Saved)` with `+ 新增` second-layer modal, Select icon, and red Trash Delete icon; Tab 2 `LAN 掃描` with manual trigger, Remote Server detection, Select icon, and green Save/Unsave Toggle icon (`key = ip, value = ip`).
+              - **Token Picker Modal**: Unified Saved list with `+ 新增` second-layer modal, masked display, Select icon, and red Trash Delete icon.
+            - **Independent Local KV Stores (`savedIps` & `savedTokens`) + Key Auto-Matching**: Selecting an IP auto-fills its Token ONLY when a matching key exists in `savedTokens`; unsaved raw login tokens never auto-fill on next launch (Placeholder Only).
+            - **Post-Login Save Prompt Modal**: After successful login with an unsaved IP or Token, prompts the user to optionally save under a shared `Key` name (`Confirm`).
+            - **Terminal `>_` Developer App Icon**: Android Legacy + Adaptive API 26+ (`#0B0F1F` + 66% safe-zone foreground), iOS 19-size `AppIcon.appiconset`, and `512×512` Google Play Store icon.
 
             ### Included Assets
             - **`cyber-pantheon-remote-android.aab`** — Google Play Store Android App Bundle (`io.github.cyberpantheon2026.remote`)

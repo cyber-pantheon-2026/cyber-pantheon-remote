@@ -6,14 +6,23 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 import '../models/remote_models.dart';
 import '../services/image_cache_service.dart';
 import '../services/remote_api.dart';
+import '../services/saved_kv_store.dart';
+import '../widgets/connection_modals.dart';
 import '../widgets/live_quota_card.dart';
 import 'connect_screen.dart';
 import 'conversation_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
   final ServerConfig config;
+  final PendingSaveCredentials? pendingSavePrompt;
+  final SavedKvStore? kvStore;
 
-  const DashboardScreen({super.key, required this.config});
+  const DashboardScreen({
+    super.key,
+    required this.config,
+    this.pendingSavePrompt,
+    this.kvStore,
+  });
 
   @override
   State<DashboardScreen> createState() => _DashboardScreenState();
@@ -29,6 +38,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   bool _quotaRefreshing = false;
   bool _wsConnected = false;
   bool _navigatedOut = false;
+  bool _promptShown = false;
   String? _error;
 
   @override
@@ -42,6 +52,36 @@ class _DashboardScreenState extends State<DashboardScreen> {
         _refresh(refreshQuota: true, silent: true);
       }
     });
+    if (widget.pendingSavePrompt != null && widget.pendingSavePrompt!.needsSave) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _maybeShowSavePrompt();
+      });
+    }
+  }
+
+  Future<void> _maybeShowSavePrompt() async {
+    if (_promptShown || !mounted || _navigatedOut) return;
+    final pending = widget.pendingSavePrompt;
+    if (pending == null || !pending.needsSave) return;
+    _promptShown = true;
+
+    final savedKey = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => SaveCredentialsPromptDialog(
+        pending: pending,
+        store: widget.kvStore ?? const SavedKvStore(),
+      ),
+    );
+
+    if (savedKey != null && savedKey.isNotEmpty && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 2),
+          content: Text('已加入保存行列（Key：$savedKey）'),
+        ),
+      );
+    }
   }
 
   @override
@@ -59,13 +99,22 @@ class _DashboardScreenState extends State<DashboardScreen> {
     await _channel?.sink.close();
     if (clearToken) {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.remove('cp_remote_token');
+      await prefs.remove(SavedKvStore.lastTokenValueStorageKey);
+      await prefs.remove(SavedKvStore.lastTokenKeyStorageKey);
     }
     if (!mounted) return;
+    final nextConfig = clearToken
+        ? ServerConfig(
+            baseUrl: widget.config.baseUrl,
+            port: widget.config.port,
+            token: '',
+            username: widget.config.username,
+          )
+        : widget.config;
     Navigator.of(context).pushAndRemoveUntil(
       MaterialPageRoute(
         builder: (_) => ConnectScreen(
-          initialConfig: widget.config,
+          initialConfig: nextConfig,
           noticeBanner: notice,
         ),
       ),

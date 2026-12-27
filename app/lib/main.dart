@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'models/remote_models.dart';
 import 'screens/connect_screen.dart';
 import 'screens/dashboard_screen.dart';
+import 'services/saved_kv_store.dart';
 
 void main() {
   runApp(const CyberPantheonRemoteApp());
@@ -57,18 +57,18 @@ class _BootstrapGateState extends State<_BootstrapGate> {
   }
 
   Future<void> _loadSaved() async {
-    final prefs = await SharedPreferences.getInstance();
-    final url = prefs.getString('cp_remote_url') ?? '';
-    final port = prefs.getInt('cp_remote_port') ?? 48731;
-    final token = prefs.getString('cp_remote_token') ?? '';
-    final username = prefs.getString('cp_remote_username') ?? '';
+    const store = SavedKvStore();
+    final last = await store.loadLastConnection();
+    if (!mounted) return;
     setState(() {
-      if (url.isNotEmpty && token.isNotEmpty && username.trim().isNotEmpty) {
+      if (last.ipAddress.isNotEmpty &&
+          last.resolvedToken.isNotEmpty &&
+          last.username.trim().isNotEmpty) {
         _savedConfig = ServerConfig(
-          baseUrl: url,
-          port: port,
-          token: token,
-          username: username.trim(),
+          baseUrl: last.ipAddress,
+          port: last.port,
+          token: last.resolvedToken,
+          username: last.username.trim(),
         );
       }
       _loaded = true;

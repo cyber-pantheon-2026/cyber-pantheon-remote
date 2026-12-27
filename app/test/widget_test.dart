@@ -9,7 +9,8 @@ import 'package:cyber_pantheon_remote_app/screens/connect_screen.dart';
 import 'package:cyber_pantheon_remote_app/services/image_cache_service.dart';
 import 'package:cyber_pantheon_remote_app/services/lan_scanner_service.dart';
 import 'package:cyber_pantheon_remote_app/services/remote_api.dart';
-import 'package:cyber_pantheon_remote_app/services/saved_host_store.dart';
+import 'package:cyber_pantheon_remote_app/services/saved_kv_store.dart';
+import 'package:cyber_pantheon_remote_app/widgets/connection_modals.dart';
 import 'package:cyber_pantheon_remote_app/widgets/image_preview_widgets.dart';
 import 'package:cyber_pantheon_remote_app/widgets/live_quota_card.dart';
 
@@ -356,54 +357,68 @@ void main() {
     expect(find.byType(ImageLightboxDialog), findsNothing);
   });
 
-  test('SavedHostStore normalizes host keys and persists IP <-> Token CRUD cleanly', () async {
+  test('SavedKvStore manages independent savedIps & savedTokens, LAN toggle, key matching, and unsaved token rule', () async {
     SharedPreferences.setMockInitialValues({});
-    const store = SavedHostStore();
+    const store = SavedKvStore();
 
-    expect(normalizeHostKey('http://192.168.1.50:48731/'), '192.168.1.50');
-    expect(normalizeHostKey('HTTPS://Home.DDNS.Net/path'), 'home.ddns.net');
-    expect(normalizeHostKey('10.0.0.8'), '10.0.0.8');
+    expect(normalizeIpOrHost('http://192.168.50.20:48731/'), '192.168.50.20');
+    expect(normalizeIpOrHost('HTTPS://Home.DDNS.Net/path'), 'home.ddns.net');
+    expect(maskTokenValue('secret-token-7788'), '••••7788');
 
-    final t1 = DateTime.utc(2026, 12, 27, 10, 0);
-    final t2 = DateTime.utc(2026, 12, 27, 11, 0);
+    // Independent savedIps & savedTokens CRUD
+    await store.saveIp('Home PC', '192.168.50.20');
+    await store.saveToken('Home PC', 'tok-home-7788');
+    await store.saveToken('Other Key', 'tok-other-1234');
 
-    await store.upsert(
-      baseUrl: 'http://192.168.1.50',
+    // Key-based auto-matching finds token ONLY when key exists in savedTokens
+    final matched = await store.resolveTokenForIp(
+      ipKey: 'Home PC',
+      ipAddress: '192.168.50.20',
+    );
+    expect(matched, isNotNull);
+    expect(matched!.key, 'Home PC');
+    expect(matched.value, 'tok-home-7788');
+
+    final unmatched = await store.resolveTokenForIp(
+      ipAddress: '192.168.50.99',
+    );
+    expect(unmatched, isNull);
+
+    // LAN Toggle: first call saves key=ip, value=ip; second call deletes it
+    final savedNow = await store.toggleLanIp('192.168.50.42');
+    expect(savedNow, isTrue);
+    var ips = await store.loadSavedIps();
+    expect(ips['192.168.50.42'], '192.168.50.42');
+
+    final unsavedNow = await store.toggleLanIp('192.168.50.42');
+    expect(unsavedNow, isFalse);
+    ips = await store.loadSavedIps();
+    expect(ips.containsKey('192.168.50.42'), isFalse);
+
+    // Unsaved raw token during login must NOT auto-fill on next launch (Placeholder Only)
+    final pending = await store.recordSuccessfulConnection(
+      username: 'MasterPhone',
+      ipAddress: '192.168.50.99',
       port: 48731,
-      token: 'tok-home-1111',
-      label: 'Home PC',
-      now: t1,
+      token: 'raw-unsaved-token-0000',
     );
-    await store.upsert(
-      baseUrl: '10.0.0.8',
-      port: 48732,
-      token: 'tok-office-2222',
-      label: 'Office Box',
-      now: t2,
+    expect(pending, isNotNull);
+    expect(pending!.ipAlreadySaved, isFalse);
+    expect(pending.tokenAlreadySaved, isFalse);
+
+    final lastBeforeSave = await store.loadLastConnection();
+    expect(lastBeforeSave.ipAddress, '192.168.50.99');
+    expect(lastBeforeSave.resolvedToken, isEmpty);
+
+    // Confirming post-login save stores both under the same Key and enables future auto-fill
+    await store.confirmSavePendingCredentials(
+      pending: pending,
+      keyName: 'LabBox',
     );
-
-    final sorted = await store.loadAllSorted();
-    expect(sorted.map((e) => e.hostKey).toList(), ['10.0.0.8', '192.168.1.50']);
-    expect(sorted.first.baseUrl, 'http://10.0.0.8');
-    expect(sorted.first.maskedToken, '••••2222');
-
-    // Updating token without label preserves existing label
-    await store.upsert(
-      baseUrl: 'http://192.168.1.50:48731',
-      port: 48731,
-      token: 'tok-home-9999',
-      now: DateTime.utc(2026, 12, 27, 12, 0),
-    );
-    final updated = await store.getByHost('192.168.1.50');
-    expect(updated, isNotNull);
-    expect(updated!.token, 'tok-home-9999');
-    expect(updated.label, 'Home PC');
-
-    final removed = await store.remove('http://10.0.0.8');
-    expect(removed, isTrue);
-    final remaining = await store.loadAllSorted();
-    expect(remaining.length, 1);
-    expect(remaining.first.hostKey, '192.168.1.50');
+    final lastAfterSave = await store.loadLastConnection();
+    expect(lastAfterSave.resolvedToken, 'raw-unsaved-token-0000');
+    expect((await store.loadSavedIps())['LabBox'], '192.168.50.99');
+    expect((await store.loadSavedTokens())['LabBox'], 'raw-unsaved-token-0000');
   });
 
   test('LanScannerService subnet calculation, Wi-Fi selection, sorting, and batch scanning', () async {
@@ -496,27 +511,22 @@ void main() {
     );
   });
 
-  testWidgets('ConnectScreen starts with empty IP, scans LAN, and auto-fills saved Token on tap', (tester) async {
+  testWidgets('ConnectScreen v1.5.0 slim layout, IP & Token modals, second-layer add, LAN green toggle, and key matching', (tester) async {
     SharedPreferences.setMockInitialValues({});
-    const store = SavedHostStore();
-    await store.upsert(
-      baseUrl: 'http://192.168.50.20',
-      port: 48731,
-      token: 'saved-secret-token-7788',
-      label: 'Studio PC',
-    );
+    const store = SavedKvStore();
+    await store.saveToken('Home PC', 'saved-secret-token-7788');
 
     final mockScanner = LanScannerService(
       interfaceProvider: () async => const [
         InterfaceAddressCandidate(interfaceName: 'wlan0', ip: '192.168.50.102'),
       ],
       hostProbe: (ip, port, timeout, includeOther) async {
-        if (ip == '192.168.50.20') {
+        if (ip == '192.168.50.42') {
           return LanHostResult(
             ip: ip,
             port: port,
             isRemoteServer: true,
-            serverVersion: '1.4.0',
+            serverVersion: '1.5.0',
             latencyMs: 9,
           );
         }
@@ -533,34 +543,130 @@ void main() {
       MaterialApp(
         theme: ThemeData.dark(),
         home: ConnectScreen(
-          hostStore: store,
+          kvStore: store,
           lanScanner: mockScanner,
         ),
       ),
     );
     await tester.pumpAndSettle();
 
-    // Fresh launch must start with an empty Server IP/URL field (no hardcoded LAN IP)
+    // Slim ConnectScreen: empty IP & Token, pure icon buttons (no inline Saved Hosts or Scan text button)
     final initialFields = tester.widgetList<TextField>(find.byType(TextField)).toList();
     expect(initialFields[1].controller?.text, isEmpty);
-    expect(find.text('Studio PC'), findsOneWidget);
+    expect(initialFields[3].controller?.text, isEmpty);
+    expect(find.byKey(const Key('open_ip_modal_button')), findsOneWidget);
+    expect(find.byKey(const Key('open_token_modal_button')), findsOneWidget);
+    expect(find.text('掃描區網'), findsNothing);
 
-    // Trigger LAN scan
-    await tester.tap(find.byKey(const Key('scan_lan_button')));
+    // 1. Open Modal #1 (IP Picker) -> Tab 1 Saved -> + Add second-layer modal
+    await tester.tap(find.byKey(const Key('open_ip_modal_button')));
+    await tester.pumpAndSettle();
+    expect(find.text('Server IP 管理'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('add_saved_ip_button')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('add_kv_key_field')), 'Home PC');
+    await tester.enterText(find.byKey(const Key('add_kv_value_field')), '192.168.50.20');
+    await tester.tap(find.byKey(const Key('add_kv_confirm_button')));
     await tester.pumpAndSettle();
 
-    expect(find.text('192.168.50.20:48731'), findsOneWidget);
+    expect(find.text('Home PC'), findsOneWidget);
+    expect(find.text('192.168.50.20'), findsOneWidget);
+
+    // 2. Switch to Tab 2 LAN Scan -> manual scan -> Green Save Toggle + Unsave Toggle
+    await tester.tap(find.byKey(const Key('ip_modal_tab_lan')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('modal_start_lan_scan_button')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('192.168.50.42:48731'), findsOneWidget);
     expect(find.textContaining('Remote Server 已就緒'), findsOneWidget);
-    expect(find.text('🔑 已存 Token'), findsOneWidget);
 
-    // Tap discovered Remote Server -> fills IP + automatically populates matching saved Token
-    await tester.tap(find.text('192.168.50.20:48731'));
+    final toggleBtn = find.byKey(const Key('toggle_save_lan_ip_192.168.50.42'));
+    await tester.tap(toggleBtn);
+    await tester.pumpAndSettle();
+    expect((await store.loadSavedIps())['192.168.50.42'], '192.168.50.42');
+    final greenIcon = tester.widget<Icon>(
+      find.descendant(of: toggleBtn, matching: find.byType(Icon)),
+    );
+    expect(greenIcon.color, const Color(0xFF4ADE80));
+
+    // Tap Save Toggle again -> removes from savedIps
+    await tester.tap(toggleBtn);
+    await tester.pumpAndSettle();
+    expect((await store.loadSavedIps()).containsKey('192.168.50.42'), isFalse);
+
+    // 3. Switch back to Tab 1 Saved -> Select 'Home PC' -> auto-fills IP + matching Token from savedTokens!
+    await tester.tap(find.byKey(const Key('ip_modal_tab_saved')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('select_saved_ip_Home PC')));
     await tester.pumpAndSettle();
 
-    final fields = tester.widgetList<TextField>(find.byType(TextField)).toList();
-    // fields: [0]=Username, [1]=Server IP/URL, [2]=Port, [3]=Token
-    expect(fields[1].controller?.text, 'http://192.168.50.20');
-    expect(fields[2].controller?.text, '48731');
-    expect(fields[3].controller?.text, 'saved-secret-token-7788');
+    final fieldsAfterIp = tester.widgetList<TextField>(find.byType(TextField)).toList();
+    expect(fieldsAfterIp[1].controller?.text, '192.168.50.20');
+    expect(fieldsAfterIp[3].controller?.text, 'saved-secret-token-7788');
+
+    // 4. Open Modal #2 (Token Picker) -> + Add second-layer modal -> Select -> Delete
+    await tester.tap(find.byKey(const Key('open_token_modal_button')));
+    await tester.pumpAndSettle();
+    expect(find.text('已保存 Token'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('add_saved_token_button')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('add_kv_key_field')), 'Backup');
+    await tester.enterText(find.byKey(const Key('add_kv_value_field')), 'backup-token-9999');
+    await tester.tap(find.byKey(const Key('add_kv_confirm_button')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Backup'), findsOneWidget);
+    expect(find.text('••••9999'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('select_saved_token_Backup')));
+    await tester.pumpAndSettle();
+    final fieldsAfterTok = tester.widgetList<TextField>(find.byType(TextField)).toList();
+    expect(fieldsAfterTok[3].controller?.text, 'backup-token-9999');
+
+    // Re-open Token modal and delete 'Backup' with red trash icon
+    await tester.tap(find.byKey(const Key('open_token_modal_button')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('delete_saved_token_Backup')));
+    await tester.pumpAndSettle();
+    expect(find.text('Backup'), findsNothing);
+    expect((await store.loadSavedTokens()).containsKey('Backup'), isFalse);
+  });
+
+  testWidgets('SaveCredentialsPromptDialog asks to save and writes Key to both KV stores on Confirm', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    const store = SavedKvStore();
+    const pending = PendingSaveCredentials(
+      ipValue: '192.168.50.77',
+      tokenValue: 'fresh-token-4455',
+      ipAlreadySaved: false,
+      tokenAlreadySaved: false,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(),
+        home: Scaffold(
+          body: SaveCredentialsPromptDialog(
+            pending: pending,
+            store: store,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('是否加入保存行列？'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('save_prompt_proceed_button')));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byKey(const Key('save_prompt_key_field')), 'StudioBox');
+    await tester.tap(find.byKey(const Key('save_prompt_confirm_button')));
+    await tester.pumpAndSettle();
+
+    expect((await store.loadSavedIps())['StudioBox'], '192.168.50.77');
+    expect((await store.loadSavedTokens())['StudioBox'], 'fresh-token-4455');
   });
 }
