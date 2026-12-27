@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apply Cyber Pantheon Remote Cute Gemini App Icon to Android (Legacy + Adaptive API 26+), iOS, and Web."""
+"""Apply Cyber Pantheon Remote Terminal App Icon to Android (Legacy + Adaptive API 26+), iOS, Web, and Play Store."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ from PIL import Image
 REPO_ROOT = Path(__file__).resolve().parent.parent
 APP_DIR = REPO_ROOT / 'app'
 ICON_SRC = APP_DIR / 'assets' / 'icon' / 'app_icon.png'
+ADAPTIVE_FG_SRC = APP_DIR / 'assets' / 'icon' / 'app_icon_adaptive_fg.png'
+PLAY_ICON_DST = REPO_ROOT / 'store' / 'google_play' / 'app_icon_512.png'
 
 ANDROID_LEGACY_SIZES = {
     'mipmap-mdpi': 48,
@@ -28,26 +30,27 @@ ANDROID_ADAPTIVE_FG_SIZES = {
     'drawable-xxxhdpi': 432,
 }
 
-ADAPTIVE_BG_HEX = '#150D2E'
+# Deep terminal midnight navy matching Game Artist's adaptive foreground spec
+ADAPTIVE_BG_HEX = '#0B0F1F'
 
 
-def apply_android(im_rgba: Image.Image) -> None:
+def apply_android(im_legacy_rgba: Image.Image, im_fg_rgba: Image.Image) -> None:
     res_dir = APP_DIR / 'android' / 'app' / 'src' / 'main' / 'res'
     if not res_dir.exists():
         print('[icon] app/android res dir not present; skipping Android icons.')
         return
 
-    # 1. Legacy mipmap-* launcher icons
+    # 1. Legacy mipmap-* launcher icons (full-bleed square artwork)
     for folder, px in ANDROID_LEGACY_SIZES.items():
         dst = res_dir / folder / 'ic_launcher.png'
         dst.parent.mkdir(parents=True, exist_ok=True)
-        im_rgba.resize((px, px), Image.Resampling.LANCZOS).save(dst, 'PNG')
+        im_legacy_rgba.resize((px, px), Image.Resampling.LANCZOS).save(dst, 'PNG')
 
-    # 2. Adaptive Icon foreground drawables (API 26+)
+    # 2. Adaptive Icon foreground drawables (API 26+, safe-zone transparent foreground)
     for folder, px in ANDROID_ADAPTIVE_FG_SIZES.items():
         dst = res_dir / folder / 'ic_launcher_foreground.png'
         dst.parent.mkdir(parents=True, exist_ok=True)
-        im_rgba.resize((px, px), Image.Resampling.LANCZOS).save(dst, 'PNG')
+        im_fg_rgba.resize((px, px), Image.Resampling.LANCZOS).save(dst, 'PNG')
 
     # 3. Adaptive Icon background color resource
     values_dir = res_dir / 'values'
@@ -78,7 +81,7 @@ def apply_android(im_rgba: Image.Image) -> None:
         assert 'android:icon="@mipmap/ic_launcher"' in txt, (
             'AndroidManifest.xml missing android:icon="@mipmap/ic_launcher"'
         )
-    print('[icon] Applied Android Legacy + Adaptive (API 26+, #150D2E) launcher icons.')
+    print(f'[icon] Applied Android Legacy + Adaptive (API 26+, {ADAPTIVE_BG_HEX}) launcher icons.')
 
 
 def apply_ios(im_rgb: Image.Image) -> None:
@@ -122,6 +125,12 @@ def apply_web(im_rgba: Image.Image) -> None:
     print('[icon] Applied Web icons & favicon.')
 
 
+def sync_play_store_icon(im_rgb: Image.Image) -> None:
+    if PLAY_ICON_DST.parent.exists() and not PLAY_ICON_DST.exists():
+        im_rgb.resize((512, 512), Image.Resampling.LANCZOS).save(PLAY_ICON_DST, 'PNG')
+        print(f'[icon] Generated Google Play 512x512 icon: {PLAY_ICON_DST}')
+
+
 def main() -> int:
     if not ICON_SRC.exists():
         print(f'[icon] ERROR: missing source icon {ICON_SRC}', file=sys.stderr)
@@ -129,9 +138,16 @@ def main() -> int:
     with Image.open(ICON_SRC) as src:
         im_rgba = src.convert('RGBA')
         im_rgb = src.convert('RGB')
-        apply_android(im_rgba)
+        if ADAPTIVE_FG_SRC.exists():
+            with Image.open(ADAPTIVE_FG_SRC) as fg_src:
+                im_fg_rgba = fg_src.convert('RGBA')
+                print(f'[icon] Using dedicated Adaptive Foreground: {ADAPTIVE_FG_SRC.name}')
+                apply_android(im_rgba, im_fg_rgba)
+        else:
+            apply_android(im_rgba, im_rgba)
         apply_ios(im_rgb)
         apply_web(im_rgba)
+        sync_play_store_icon(im_rgb)
     return 0
 
 

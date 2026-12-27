@@ -2,10 +2,14 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:cyber_pantheon_remote_app/main.dart';
 import 'package:cyber_pantheon_remote_app/models/remote_models.dart';
+import 'package:cyber_pantheon_remote_app/screens/connect_screen.dart';
 import 'package:cyber_pantheon_remote_app/services/image_cache_service.dart';
+import 'package:cyber_pantheon_remote_app/services/lan_scanner_service.dart';
 import 'package:cyber_pantheon_remote_app/services/remote_api.dart';
+import 'package:cyber_pantheon_remote_app/services/saved_host_store.dart';
 import 'package:cyber_pantheon_remote_app/widgets/image_preview_widgets.dart';
 import 'package:cyber_pantheon_remote_app/widgets/live_quota_card.dart';
 
@@ -22,15 +26,15 @@ final Uint8List _samplePngBytes = Uint8List.fromList(<int>[
 void main() {
   test('ServerConfig resolves LAN IP, DDNS, and username query cleanly', () {
     const lan = ServerConfig(
-      baseUrl: 'http://192.168.0.133',
+      baseUrl: 'http://192.168.1.50',
       port: 48731,
       token: 'secret-token',
       username: 'MasterPhone',
     );
-    expect(lan.resolvedHttpBase, 'http://192.168.0.133:48731');
+    expect(lan.resolvedHttpBase, 'http://192.168.1.50:48731');
     expect(
       lan.resolvedWsUrl,
-      'ws://192.168.0.133:48731/ws?token=secret-token&username=MasterPhone',
+      'ws://192.168.1.50:48731/ws?token=secret-token&username=MasterPhone',
     );
 
     const ddns = ServerConfig(
@@ -350,5 +354,213 @@ void main() {
     await tester.tap(find.byIcon(Icons.close_rounded));
     await tester.pumpAndSettle();
     expect(find.byType(ImageLightboxDialog), findsNothing);
+  });
+
+  test('SavedHostStore normalizes host keys and persists IP <-> Token CRUD cleanly', () async {
+    SharedPreferences.setMockInitialValues({});
+    const store = SavedHostStore();
+
+    expect(normalizeHostKey('http://192.168.1.50:48731/'), '192.168.1.50');
+    expect(normalizeHostKey('HTTPS://Home.DDNS.Net/path'), 'home.ddns.net');
+    expect(normalizeHostKey('10.0.0.8'), '10.0.0.8');
+
+    final t1 = DateTime.utc(2026, 12, 27, 10, 0);
+    final t2 = DateTime.utc(2026, 12, 27, 11, 0);
+
+    await store.upsert(
+      baseUrl: 'http://192.168.1.50',
+      port: 48731,
+      token: 'tok-home-1111',
+      label: 'Home PC',
+      now: t1,
+    );
+    await store.upsert(
+      baseUrl: '10.0.0.8',
+      port: 48732,
+      token: 'tok-office-2222',
+      label: 'Office Box',
+      now: t2,
+    );
+
+    final sorted = await store.loadAllSorted();
+    expect(sorted.map((e) => e.hostKey).toList(), ['10.0.0.8', '192.168.1.50']);
+    expect(sorted.first.baseUrl, 'http://10.0.0.8');
+    expect(sorted.first.maskedToken, '••••2222');
+
+    // Updating token without label preserves existing label
+    await store.upsert(
+      baseUrl: 'http://192.168.1.50:48731',
+      port: 48731,
+      token: 'tok-home-9999',
+      now: DateTime.utc(2026, 12, 27, 12, 0),
+    );
+    final updated = await store.getByHost('192.168.1.50');
+    expect(updated, isNotNull);
+    expect(updated!.token, 'tok-home-9999');
+    expect(updated.label, 'Home PC');
+
+    final removed = await store.remove('http://10.0.0.8');
+    expect(removed, isTrue);
+    final remaining = await store.loadAllSorted();
+    expect(remaining.length, 1);
+    expect(remaining.first.hostKey, '192.168.1.50');
+  });
+
+  test('LanScannerService subnet calculation, Wi-Fi selection, sorting, and batch scanning', () async {
+    expect(isPrivateLanIpv4('192.168.1.10'), isTrue);
+    expect(isPrivateLanIpv4('10.20.30.40'), isTrue);
+    expect(isPrivateLanIpv4('172.16.0.1'), isTrue);
+    expect(isPrivateLanIpv4('172.31.255.254'), isTrue);
+    expect(isPrivateLanIpv4('172.32.0.1'), isFalse);
+    expect(isPrivateLanIpv4('127.0.0.1'), isFalse);
+    expect(isPrivateLanIpv4('169.254.1.5'), isFalse);
+    expect(isPrivateLanIpv4('8.8.8.8'), isFalse);
+
+    expect(extractIpv4SubnetPrefix('192.168.50.102'), '192.168.50');
+    final targets = buildSlash24Targets('192.168.50.102');
+    expect(targets.length, 253);
+    expect(targets.first, '192.168.50.1');
+    expect(targets.last, '192.168.50.254');
+    expect(targets.contains('192.168.50.102'), isFalse);
+
+    // Wi-Fi interface preferred over cellular/VPN tunnels
+    final picked = selectBestPrivateSubnet(const [
+      InterfaceAddressCandidate(interfaceName: 'rmnet0', ip: '10.12.0.5'),
+      InterfaceAddressCandidate(interfaceName: 'utun0', ip: '10.99.0.2'),
+      InterfaceAddressCandidate(interfaceName: 'wlan0', ip: '192.168.50.102'),
+    ]);
+    expect(picked, isNotNull);
+    expect(picked!.subnetPrefix, '192.168.50');
+    expect(picked.interfaceName, 'wlan0');
+
+    // No Wi-Fi / only cellular returns null
+    expect(
+      selectBestPrivateSubnet(const [
+        InterfaceAddressCandidate(interfaceName: 'rmnet0', ip: '10.12.0.5'),
+      ]),
+      isNull,
+    );
+
+    final scanner = LanScannerService(
+      interfaceProvider: () async => const [
+        InterfaceAddressCandidate(interfaceName: 'wlan0', ip: '192.168.50.102'),
+      ],
+      hostProbe: (ip, port, timeout, includeOther) async {
+        if (ip == '192.168.50.1') {
+          return LanHostResult(
+            ip: ip,
+            port: port,
+            isRemoteServer: false,
+            latencyMs: 3,
+          );
+        }
+        if (ip == '192.168.50.20') {
+          return LanHostResult(
+            ip: ip,
+            port: port,
+            isRemoteServer: true,
+            serverVersion: '1.4.0',
+            wsClients: 1,
+            latencyMs: 18,
+          );
+        }
+        return null;
+      },
+    );
+
+    LanScanProgress? lastProgress;
+    final results = await scanner.scanSubnet(
+      port: 48731,
+      batchSize: 32,
+      onProgress: (p) => lastProgress = p,
+    );
+
+    expect(lastProgress, isNotNull);
+    expect(lastProgress!.scanned, 253);
+    expect(lastProgress!.total, 253);
+    expect(results.length, 2);
+    // Remote Server must always be pinned before non-server hosts regardless of latency
+    expect(results.first.ip, '192.168.50.20');
+    expect(results.first.isRemoteServer, isTrue);
+    expect(results.last.ip, '192.168.50.1');
+
+    // No Wi-Fi subnet throws descriptive LanScanException
+    final offlineScanner = LanScannerService(
+      interfaceProvider: () async => const [],
+    );
+    await expectLater(
+      () => offlineScanner.scanSubnet(port: 48731),
+      throwsA(
+        isA<LanScanException>().having((e) => e.code, 'code', 'NO_WIFI_SUBNET'),
+      ),
+    );
+  });
+
+  testWidgets('ConnectScreen starts with empty IP, scans LAN, and auto-fills saved Token on tap', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    const store = SavedHostStore();
+    await store.upsert(
+      baseUrl: 'http://192.168.50.20',
+      port: 48731,
+      token: 'saved-secret-token-7788',
+      label: 'Studio PC',
+    );
+
+    final mockScanner = LanScannerService(
+      interfaceProvider: () async => const [
+        InterfaceAddressCandidate(interfaceName: 'wlan0', ip: '192.168.50.102'),
+      ],
+      hostProbe: (ip, port, timeout, includeOther) async {
+        if (ip == '192.168.50.20') {
+          return LanHostResult(
+            ip: ip,
+            port: port,
+            isRemoteServer: true,
+            serverVersion: '1.4.0',
+            latencyMs: 9,
+          );
+        }
+        return null;
+      },
+    );
+
+    tester.view.physicalSize = const Size(800, 1600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(),
+        home: ConnectScreen(
+          hostStore: store,
+          lanScanner: mockScanner,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Fresh launch must start with an empty Server IP/URL field (no hardcoded LAN IP)
+    final initialFields = tester.widgetList<TextField>(find.byType(TextField)).toList();
+    expect(initialFields[1].controller?.text, isEmpty);
+    expect(find.text('Studio PC'), findsOneWidget);
+
+    // Trigger LAN scan
+    await tester.tap(find.byKey(const Key('scan_lan_button')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('192.168.50.20:48731'), findsOneWidget);
+    expect(find.textContaining('Remote Server 已就緒'), findsOneWidget);
+    expect(find.text('🔑 已存 Token'), findsOneWidget);
+
+    // Tap discovered Remote Server -> fills IP + automatically populates matching saved Token
+    await tester.tap(find.text('192.168.50.20:48731'));
+    await tester.pumpAndSettle();
+
+    final fields = tester.widgetList<TextField>(find.byType(TextField)).toList();
+    // fields: [0]=Username, [1]=Server IP/URL, [2]=Port, [3]=Token
+    expect(fields[1].controller?.text, 'http://192.168.50.20');
+    expect(fields[2].controller?.text, '48731');
+    expect(fields[3].controller?.text, 'saved-secret-token-7788');
   });
 }

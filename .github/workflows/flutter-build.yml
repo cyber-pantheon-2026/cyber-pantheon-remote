@@ -74,6 +74,8 @@ jobs:
           txt = manifest.read_text(encoding='utf-8')
           perms = [
               '    <uses-permission android:name="android.permission.INTERNET"/>',
+              '    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>',
+              '    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>',
               '    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>',
               '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>',
           ]
@@ -145,7 +147,7 @@ jobs:
               gradle_groovy.write_text(g, encoding='utf-8')
               print('Patched android/app/build.gradle for Play Store applicationId.')
           PY
-      - name: Apply Cute Gemini App Icon (Android Legacy + Adaptive API 26+)
+      - name: Apply Terminal App Icon (Android Legacy + Adaptive API 26+)
         working-directory: app
         run: |
           python3 -m pip install --quiet pillow
@@ -201,6 +203,8 @@ jobs:
           \t<string>Scan the Antigravity IDE sidebar QR code to connect.</string>
           \t<key>NSPhotoLibraryUsageDescription</key>
           \t<string>Select photos and screenshots to upload to your Antigravity conversation.</string>
+          \t<key>NSLocalNetworkUsageDescription</key>
+          \t<string>Scan your local Wi-Fi network to discover your Antigravity IDE Remote Server.</string>
           \t<key>NSAppTransportSecurity</key>
           \t<dict>
           \t\t<key>NSAllowsArbitraryLoads</key>
@@ -228,7 +232,7 @@ jobs:
               pod_txt = re.sub(r"#?\s*platform :ios, '[0-9.]+'", "platform :ios, '15.5'", pod_txt)
               podfile.write_text(pod_txt, encoding='utf-8')
           PY
-      - name: Apply Cute Gemini App Icon (iOS AppIcon.appiconset)
+      - name: Apply Terminal App Icon (iOS AppIcon.appiconset)
         working-directory: app
         run: |
           python3 -m venv /tmp/icon-venv
@@ -288,15 +292,15 @@ jobs:
             Direct-connection remote control suite for **Antigravity IDE** (LAN IP / DDNS + Router Port Forwarding, default port `48731`, zero relay servers).
 
             ### What's New in ${{ github.ref_name }}
-            - **Inline Image Preview & Fullscreen Pinch-Zoom Lightbox**: Automatically detects Markdown links (`file://`), Markdown images, and absolute image paths in chat messages, displaying rounded thumbnails that open a fullscreen `InteractiveViewer` modal (pinch-to-zoom `0.8×–6.0×`, single-finger pan, double-tap zoom/reset, and multi-image swipe `1 / N`).
-            - **Local Phone Memory + Disk Cache (100 MB Auto-Prune)**: SHA-256 disk caching under temp storage + in-memory LRU with ETag `304 Not Modified` support for instant zero-data reloads, plus "Clear Image Cache" controls in the Dashboard menu & Connect screen.
-            - **Secure Host Media Endpoint (`GET /api/media`)**: Strict image extension & realpath root whitelist (open workspaces + `~/.gemini/antigravity/brain/`) blocking path traversal, non-images, and symlink escapes.
-            - **Live Quota Card & Android SafeArea**: Preserves dual-column Gemini/Other Quota Card, Android bottom System UI clearance, Cute Gemini App Icon, and Google Play `.aab` signing (`io.github.cyberpantheon2026.remote`).
+            - **Zero Hardcoded LAN IP (Play Store Ready)**: Removed all default developer LAN IP literals; fresh installs start with a clean empty Server IP/URL field (`192.168.x.x or host:port` hint only).
+            - **Local Key-Value Saved Hosts (`IP Address ↔ Token`)**: Persistent `SharedPreferences` connection book mapping each host/IP to its Port, Bearer Token, and optional label (auto-saved on successful connection, manual Save / Edit / Delete, and 1-tap auto-fill).
+            - **High-Concurrency LAN Scanner (`Scan LAN`)**: Non-blocking `/24` Wi-Fi subnet scanner via Dart `NetworkInterface.list()` with live progress bar & cancellation; fingerprints active **Cyber Pantheon Remote Servers** via `/health` (pinned at top with `Remote Server 已就緒` badge), lists active LAN peers, and 1-tap fills both IP and any matching saved Token!
+            - **New Terminal `>_` Developer App Icon**: Rebuilt Android Legacy + Adaptive API 26+ (`#0B0F1F` background + 66% safe-zone foreground), iOS `AppIcon.appiconset`, and `512×512` Google Play Store icon.
 
             ### Included Assets
             - **`cyber-pantheon-remote-android.aab`** — Google Play Store Android App Bundle (`io.github.cyberpantheon2026.remote`)
-            - **`cyber-pantheon-remote-android.apk`** — Direct-install Android APK (with Cute Gemini launcher icon)
-            - **`cyber-pantheon-remote-1.3.0.vsix`** — Antigravity IDE / VS Code extension (v1.3.0 with Secure Media API & Live Quota)
+            - **`cyber-pantheon-remote-android.apk`** — Direct-install Android APK (with new Terminal `>_` launcher icon)
+            - **`cyber-pantheon-remote-*.vsix`** — Antigravity IDE / VS Code extension (Secure Media API & Live Quota)
           files: |
             dist/cyber-pantheon-remote-android.aab
             dist/cyber-pantheon-remote-android.apk
