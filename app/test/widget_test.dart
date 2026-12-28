@@ -847,6 +847,16 @@ void main() {
     expect(cleaned.contains('USER_REQUEST'), isFalse);
     expect(cleaned.contains('uploaded 1 image'), isFalse);
 
+    // Assistant messages referencing <ADDITIONAL_METADATA> in prose/code must NEVER be truncated
+    const assistantMention = ConversationMessage(
+      role: 'PLANNER_RESPONSE',
+      text: 'Removed `<USER_REQUEST>` and `<ADDITIONAL_METADATA>` safely!',
+    );
+    expect(
+      cleanDisplayMessageText(assistantMention),
+      'Removed `<USER_REQUEST>` and `<ADDITIONAL_METADATA>` safely!',
+    );
+
     // Muted chat time formatting (same day -> HH:mm, cross-day -> MM/DD HH:mm)
     final sameDayNow = DateTime.utc(2026, 12, 28, 16, 10);
     expect(

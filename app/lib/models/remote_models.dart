@@ -564,9 +564,12 @@ String formatChatMessageTime(
 }
 
 /// Strips internal XML wrappers (`<USER_REQUEST>`, `<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>`)
-/// and injected image-upload / local-time boilerplate while keeping image thumbnails intact
-/// in `msg.images`.
+/// and injected image-upload / local-time boilerplate from user messages while keeping
+/// image thumbnails intact in `msg.images` and leaving assistant explanations untouched.
 String cleanDisplayMessageText(ConversationMessage msg) {
+  if (!isUserMessageRole(msg.role)) {
+    return msg.text.trim();
+  }
   var text = msg.text;
 
   // 1. Remove full or truncated <ADDITIONAL_METADATA> blocks
