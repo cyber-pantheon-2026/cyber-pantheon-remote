@@ -407,10 +407,13 @@ class ConversationMessage {
       }
     }
 
+    final rawTs = (json['timestamp'] as String?)?.trim();
+    final metaTs = extractMetadataTimestamp(text);
+
     return ConversationMessage(
       role: (json['role'] as String?) ?? 'event',
       text: text,
-      timestamp: json['timestamp'] as String?,
+      timestamp: (rawTs != null && rawTs.isNotEmpty) ? rawTs : metaTs,
       images: merged,
     );
   }
@@ -523,14 +526,85 @@ String displayRoleLabel(ConversationMessage msg) {
   return upper;
 }
 
-/// Strips internal XML wrappers like `<USER_REQUEST>` for clean Markdown rendering.
+/// Extracts an ISO timestamp embedded inside `<ADDITIONAL_METADATA>`
+/// (`The current local time is: 2026-12-28T15:59:56+08:00.`), if present.
+String? extractMetadataTimestamp(String rawText) {
+  if (rawText.isEmpty) return null;
+  final m = RegExp(
+    r'The current local time is:\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)',
+    caseSensitive: false,
+  ).firstMatch(rawText);
+  return m?.group(1);
+}
+
+/// Formats a chat message timestamp into a clean, compact muted label:
+/// - Same day: `15:59`
+/// - Different day: `12/28 15:59`
+String formatChatMessageTime(
+  String? iso, {
+  DateTime? now,
+  bool useLocalTime = true,
+}) {
+  if (iso == null || iso.trim().isEmpty) return '';
+  final parsed = DateTime.tryParse(iso.trim());
+  if (parsed == null) return '';
+
+  final target = useLocalTime ? parsed.toLocal() : parsed.toUtc();
+  final ref = now != null
+      ? (useLocalTime ? now.toLocal() : now.toUtc())
+      : (useLocalTime ? DateTime.now() : DateTime.now().toUtc());
+
+  final hhmm = '${_twoDigits(target.hour)}:${_twoDigits(target.minute)}';
+  final sameDay = target.year == ref.year &&
+      target.month == ref.month &&
+      target.day == ref.day;
+  if (sameDay) return hhmm;
+  final mmdd = '${_twoDigits(target.month)}/${_twoDigits(target.day)}';
+  return '$mmdd $hhmm';
+}
+
+/// Strips internal XML wrappers (`<USER_REQUEST>`, `<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>`)
+/// and injected image-upload / local-time boilerplate while keeping image thumbnails intact
+/// in `msg.images`.
 String cleanDisplayMessageText(ConversationMessage msg) {
-  var text = msg.text.trim();
-  if (text.startsWith('<USER_REQUEST>')) {
-    text = text.replaceFirst(RegExp(r'^<USER_REQUEST>\s*'), '');
-    text = text.replaceFirst(RegExp(r'\s*</USER_REQUEST>$'), '');
-  }
-  return text.trim();
+  var text = msg.text;
+
+  // 1. Remove full or truncated <ADDITIONAL_METADATA> blocks
+  text = text.replaceAll(
+    RegExp(r'<ADDITIONAL_METADATA>[\s\S]*?</ADDITIONAL_METADATA>', caseSensitive: false),
+    '',
+  );
+  text = text.replaceAll(
+    RegExp(r'<ADDITIONAL_METADATA>[\s\S]*$', caseSensitive: false),
+    '',
+  );
+
+  // 2. Remove <USER_REQUEST> / </USER_REQUEST> wrapper tags anywhere
+  text = text.replaceAll(RegExp(r'</?USER_REQUEST>', caseSensitive: false), '');
+
+  // 3. Defensively remove system-injected metadata lines if tags were stripped
+  text = text.replaceAll(
+    RegExp(r'^\s*The current local time is:[^\n]*\n?', multiLine: true, caseSensitive: false),
+    '',
+  );
+  text = text.replaceAll(
+    RegExp(
+      r'The user has uploaded \d+ image\(s\):[\s\S]*?(?:You can embed this image[^\n]*\.?|$)',
+      caseSensitive: false,
+    ),
+    '',
+  );
+  text = text.replaceAll(
+    RegExp(r'You can embed this image in an artifact[^\n]*\.?', caseSensitive: false),
+    '',
+  );
+  text = text.replaceAll(
+    RegExp(r'^\s*The user has mentioned some items[^\n]*\n?', multiLine: true, caseSensitive: false),
+    '',
+  );
+
+  // 4. Clean excessive blank lines
+  return text.replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
 }
 
 /// Converts bare `http://` and `https://` URLs (including those immediately following

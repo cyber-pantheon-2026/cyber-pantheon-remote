@@ -816,4 +816,47 @@ void main() {
     expect(openedImages.length, 1);
     expect(openedImages.first.path, '/media/proj/preview.png');
   });
+
+  test('Purges <USER_REQUEST>, <ADDITIONAL_METADATA>, and image upload boilerplate while formatting muted chat times', () {
+    const rawWithMeta = '<USER_REQUEST>\n'
+        '請幫我簡化時間跟圖片訊息，現在那個好醜\n'
+        '</USER_REQUEST>\n'
+        '<ADDITIONAL_METADATA>\n'
+        'The current local time is: 2026-12-28T15:59:56+08:00.\n\n'
+        'The user has uploaded 1 image(s):\n'
+        '- /home/zhuelly/.gemini/antigravity/brain/conv1/.user_uploaded/snap.jpg\n'
+        'You can embed this image in an artifact if you need the USER to review it.\n'
+        '</ADDITIONAL_METADATA>';
+
+    final parsed = ConversationMessage.fromJson({
+      'role': 'USER_INPUT',
+      'text': rawWithMeta,
+    });
+
+    // Image attachment must remain intact for InlineImageStrip
+    expect(parsed.images.length, 1);
+    expect(parsed.images.first.path, '/home/zhuelly/.gemini/antigravity/brain/conv1/.user_uploaded/snap.jpg');
+
+    // Timestamp extracted automatically from metadata when JSON timestamp is missing
+    expect(parsed.timestamp, '2026-12-28T15:59:56+08:00');
+
+    // Cleaned display text must contain ONLY pure user text
+    final cleaned = cleanDisplayMessageText(parsed);
+    expect(cleaned, '請幫我簡化時間跟圖片訊息，現在那個好醜');
+    expect(cleaned.contains('ADDITIONAL_METADATA'), isFalse);
+    expect(cleaned.contains('USER_REQUEST'), isFalse);
+    expect(cleaned.contains('uploaded 1 image'), isFalse);
+
+    // Muted chat time formatting (same day -> HH:mm, cross-day -> MM/DD HH:mm)
+    final sameDayNow = DateTime.utc(2026, 12, 28, 16, 10);
+    expect(
+      formatChatMessageTime('2026-12-28T07:59:56Z', now: sameDayNow, useLocalTime: false),
+      '07:59',
+    );
+    final nextDayNow = DateTime.utc(2026, 12, 29, 9, 0);
+    expect(
+      formatChatMessageTime('2026-12-28T07:59:56Z', now: nextDayNow, useLocalTime: false),
+      '12/28 07:59',
+    );
+  });
 }

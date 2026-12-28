@@ -460,6 +460,38 @@ function extractMessageText(obj) {
   return '';
 }
 
+function extractMetadataTimestamp(rawText) {
+  if (!rawText || typeof rawText !== 'string') return null;
+  const m = rawText.match(
+    /The current local time is:\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/i
+  );
+  return m ? m[1] : null;
+}
+
+function cleanUserMessageText(rawText) {
+  if (!rawText || typeof rawText !== 'string') return '';
+  let text = rawText;
+
+  // 1. Strip complete or truncated <ADDITIONAL_METADATA>...</ADDITIONAL_METADATA> blocks
+  text = text.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '');
+  text = text.replace(/<ADDITIONAL_METADATA>[\s\S]*$/gi, '');
+
+  // 2. Strip <USER_REQUEST> wrapper tags
+  text = text.replace(/<\/?USER_REQUEST>/gi, '');
+
+  // 3. Defensively strip injected metadata/upload boilerplate if tags were split or stripped
+  text = text.replace(/^\s*The current local time is:[^\n]*\n?/gim, '');
+  text = text.replace(
+    /The user has uploaded \d+ image\(s\):[\s\S]*?(?:You can embed this image[^\n]*\.?|$)/gi,
+    ''
+  );
+  text = text.replace(/You can embed this image in an artifact[^\n]*\.?/gi, '');
+  text = text.replace(/^\s*The user has mentioned some items[^\n]*\n?/gim, '');
+
+  // 4. Clean trailing/leading blank lines
+  return text.replace(/\n{3,}/g, '\n\n').trim();
+}
+
 function readRelayMessages(cid, brainDir) {
   const relayFile = path.join(brainDir, cid, '.user_uploaded', 'remote_relay.jsonl');
   if (!fs.existsSync(relayFile)) return [];
@@ -518,14 +550,19 @@ function readRecentMessages(cid, brainDir, limit = 50) {
         try {
           const obj = JSON.parse(lines[i]);
           const role = obj.role || obj.type || obj.sender || 'event';
-          const fullText = extractMessageText(obj);
-          if (!fullText) continue;
-          const images = extractImageRefsFromText(fullText);
+          const rawText = extractMessageText(obj);
+          if (!rawText) continue;
+          // Extract images and metadata timestamp BEFORE cleaning injected metadata text
+          const images = extractImageRefsFromText(rawText);
+          const metaTs = extractMetadataTimestamp(rawText);
+          const isUser = /^(user|user_input)$/i.test(String(role));
+          const displayText = isUser ? cleanUserMessageText(rawText) : rawText;
+          if (!displayText && images.length === 0) continue;
           messages.push({
             role: String(role),
-            text: fullText.length > 3600 ? `${fullText.slice(0, 3600)}…` : fullText,
+            text: displayText.length > 3600 ? `${displayText.slice(0, 3600)}…` : displayText,
             images,
-            timestamp: obj.timestamp || obj.created_at || null,
+            timestamp: obj.timestamp || obj.created_at || metaTs || null,
             model: obj.model || null,
           });
         } catch {
@@ -1046,10 +1083,62 @@ function createAntigravityStore(overrides = {}) {
     return Array.from(roots);
   }
 
+  function getRecentRelayEntries(limit = 20) {
+    const titleByCid = new Map();
+    try {
+      const rows = querySummariesRows(paths.dbPath);
+      for (const r of rows) {
+        const id = String(r.conversation_id || '');
+        if (id) {
+          titleByCid.set(id, (r.title || r.agent_name || `Conversation ${id.slice(0, 8)}`).trim());
+        }
+      }
+    } catch {
+      // Ignore DB lookup errors
+    }
+
+    const entries = [];
+    if (!fs.existsSync(paths.brainDir)) return entries;
+
+    let dirs = [];
+    try {
+      dirs = fs.readdirSync(paths.brainDir, { withFileTypes: true });
+    } catch {
+      return entries;
+    }
+
+    for (const d of dirs) {
+      if (!d.isDirectory()) continue;
+      const cid = d.name;
+      const relayMsgs = readRelayMessages(cid, paths.brainDir);
+      if (relayMsgs.length === 0) continue;
+      const title = titleByCid.get(cid) || `Conversation ${cid.slice(0, 8)}`;
+      for (const m of relayMsgs) {
+        entries.push({
+          conversationId: cid,
+          shortId: cid.slice(0, 8),
+          title,
+          role: m.role,
+          text: m.text,
+          timestamp: m.timestamp || null,
+        });
+      }
+    }
+
+    entries.sort((a, b) => {
+      const ta = a.timestamp ? Date.parse(a.timestamp) : 0;
+      const tb = b.timestamp ? Date.parse(b.timestamp) : 0;
+      return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+    });
+
+    return entries.slice(0, Math.max(1, limit));
+  }
+
   return {
     brainDir: paths.brainDir,
     getStatus,
     getConversationDetail,
+    getRecentRelayEntries,
     sendConversationMessage,
     refreshQuota,
     hasFreshQuota,
@@ -1063,4 +1152,6 @@ module.exports = {
   parseAgyUsagePayload,
   resolveAgyBinary,
   extractImageRefsFromText,
+  extractMetadataTimestamp,
+  cleanUserMessageText,
 };

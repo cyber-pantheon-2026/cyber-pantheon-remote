@@ -311,16 +311,15 @@ jobs:
             Direct-connection remote control suite for **Antigravity IDE** (LAN IP / DDNS + Router Port Forwarding, default port `48731`, zero relay servers).
 
             ### What's New in ${{ github.ref_name }}
-            - **Fixed `ANTIGRAVITY_LS_UNAVAILABLE` on Message Send (Extension v1.6.0)**: Upgraded `antigravityStore.js` with dynamic LS discovery + automatic official `agy` CLI execution fallback (zero dependency on Extension Host env vars), relay message merging, and detailed OutputChannel diagnostics.
-            - **Seamless Auto-Reconnect & Connected Clients Reliability**: Persistent per-device `clientId` session reclaim (`4000 SESSION_REPLACED`), 20s WebSocket Ping/Pong heartbeat, `WidgetsBindingObserver` (`AppLifecycleState.resumed`) wake-from-sleep auto-reconnect, and exponential backoff with live status indicator (`重連中… → 已連線`).
-            - **Clickable Markdown & Bare URLs (`url_launcher`)**: Enabled GitHub Web autolink extension + Android `<queries>` & iOS `LSApplicationQueriesSchemes` so both `[label](https://...)` and bare `https://...` URLs open cleanly in the external browser, while local `file://` image links open directly in the fullscreen pinch-zoom Lightbox!
-            - **Clean Chat by Default (Hide `GENERIC` System Cards)**: Filters out noisy `GENERIC` / `SYSTEM_MESSAGE` / `CHECKPOINT` cards by default with a top-right toggle to show them on demand.
-            - **Fold In / Fold Out Message Cards & True Bottom-Anchored Scrolling (`reverse: true`)**: Tap any message header to fold long messages into a 2-line preview; switched chat `ListView` to `reverse: true` so opening any conversation lands 100% accurately at the bottom of the newest message even as images load asynchronously.
+            - **Extension Sidebar 📱 Mobile Relay Log (v1.7.0)**: Added a live Mobile Relay Log panel inside the Antigravity IDE sidebar aggregating `.user_uploaded/remote_relay.jsonl` across conversations (showing conversation title, timestamp, mobile prompts, and collapsible AI replies with live refresh).
+            - **Purged `<USER_REQUEST>` & `<ADDITIONAL_METADATA>` Boilerplate**: Double-layer cleanup in both Extension API and Flutter App strips `<USER_REQUEST>`, `<ADDITIONAL_METADATA>`, `The current local time is: ...`, and `The user has uploaded N image(s): ... You can embed this image...` while preserving clean image thumbnails underneath the bubble.
+            - **Subtle Muted Gray Timestamps**: Clean `HH:mm` (or `MM/DD HH:mm` across days) muted gray `11px` timestamps placed neatly in the bubble header beside the fold chevron.
+            - **Official Release Keystore Signed APK & Play AAB**: Permanent release signing (`versionCode 9`) enabling direct in-place APK upgrades over v1.6.0 without uninstalling!
 
             ### Included Assets
-            - **`cyber-pantheon-remote-android.aab`** — Google Play Store Android App Bundle (`io.github.cyberpantheon2026.remote`, `versionCode 8`)
-            - **`cyber-pantheon-remote-android.apk`** — Direct-install Android APK (v1.6.0)
-            - **`cyber-pantheon-remote-1.6.0.vsix`** — Antigravity IDE / VS Code extension (v1.6.0 with `agy` CLI dispatch & heartbeat)
+            - **`cyber-pantheon-remote-android.aab`** — Google Play Store Android App Bundle (`io.github.cyberpantheon2026.remote`, `versionCode 9`, Release Signed)
+            - **`cyber-pantheon-remote-android.apk`** — Direct-install Android APK (v1.7.0, Release Signed — direct upgrade over v1.6.0!)
+            - **`cyber-pantheon-remote-1.7.0.vsix`** — Antigravity IDE / VS Code extension (v1.7.0 with Mobile Relay Log sidebar & clean metadata API)
           files: |
             dist/cyber-pantheon-remote-android.aab
             dist/cyber-pantheon-remote-android.apk

@@ -8,10 +8,16 @@ import WebSocket from 'ws';
 import storeMod from '../src/antigravityStore.js';
 import serverMod from '../src/remoteServer.js';
 
-const { createAntigravityStore, parseAgyUsagePayload, extractImageRefsFromText } = storeMod;
+const {
+  createAntigravityStore,
+  parseAgyUsagePayload,
+  extractImageRefsFromText,
+  extractMetadataTimestamp,
+  cleanUserMessageText,
+} = storeMod;
 const { createRemoteServer } = serverMod;
 
-describe('Cyber Pantheon Remote Extension Server v1.6.0', () => {
+describe('Cyber Pantheon Remote Extension Server v1.7.0', () => {
   let tmpDir;
   let workspaceDir;
   let outsideDir;
@@ -168,12 +174,12 @@ describe('Cyber Pantheon Remote Extension Server v1.6.0', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('GET /health succeeds without authentication and reports v1.6.0', async () => {
+  it('GET /health succeeds without authentication and reports v1.7.0', async () => {
     const r = await fetch(`${baseUrl}/health`);
     assert.equal(r.status, 200);
     const j = await r.json();
     assert.equal(j.ok, true);
-    assert.equal(j.version, '1.6.0');
+    assert.equal(j.version, '1.7.0');
   });
 
   it('rejects missing token (401) and missing username (400 USERNAME_REQUIRED)', async () => {
@@ -529,12 +535,51 @@ describe('Cyber Pantheon Remote Extension Server v1.6.0', () => {
       assert.equal(calls.length, 2);
       assert.equal(relayEvents.length, 1);
 
-      // Verify both user prompt and AI reply appear in getConversationDetail()
+      // Verify both user prompt and AI reply appear in getConversationDetail() and getRecentRelayEntries()
       const detail = cliStore.getConversationDetail('conv-001', 50);
       assert.ok(detail.messages.some((m) => m.text.includes('Run smoke test')));
       assert.ok(detail.messages.some((m) => m.text.includes('Executed cleanly via agy CLI!')));
+
+      const relayLog = cliStore.getRecentRelayEntries(10);
+      assert.ok(relayLog.length >= 2);
+      assert.equal(relayLog[0].title, 'Tech Support');
+      assert.ok(relayLog.some((e) => e.role === 'user' && e.text.includes('Run smoke test')));
+      assert.ok(relayLog.some((e) => e.role === 'assistant' && e.text.includes('Executed cleanly via agy CLI!')));
     } finally {
       if (prevLs !== undefined) process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
     }
+  });
+
+  it('purges <USER_REQUEST>, <ADDITIONAL_METADATA>, and image upload boilerplate while preserving images & timestamp', async () => {
+    const rawUserMsg = [
+      '<USER_REQUEST>',
+      '好的，請幫我簡化時間與圖片訊息！',
+      '</USER_REQUEST>',
+      '<ADDITIONAL_METADATA>',
+      'The current local time is: 2026-12-28T15:59:56+08:00.',
+      '',
+      'The user has uploaded 1 image(s):',
+      `- ${sampleBrainPng}`,
+      'You can embed this image in an artifact if you need the USER to review it.',
+      '</ADDITIONAL_METADATA>',
+    ].join('\n');
+
+    assert.equal(extractMetadataTimestamp(rawUserMsg), '2026-12-28T15:59:56+08:00');
+    assert.equal(cleanUserMessageText(rawUserMsg), '好的，請幫我簡化時間與圖片訊息！');
+    const imgs = extractImageRefsFromText(rawUserMsg);
+    assert.equal(imgs.length, 1);
+    assert.equal(imgs[0].path, sampleBrainPng);
+
+    // GET /api/relay-log endpoint returns structured entries
+    const rRelay = await fetch(`${baseUrl}/api/relay-log`, {
+      headers: {
+        Authorization: `Bearer ${TOKEN}`,
+        'X-Remote-Username': 'RelayInspector',
+      },
+    });
+    assert.equal(rRelay.status, 200);
+    const jRelay = await rRelay.json();
+    assert.equal(jRelay.ok, true);
+    assert.ok(Array.isArray(jRelay.entries));
   });
 });

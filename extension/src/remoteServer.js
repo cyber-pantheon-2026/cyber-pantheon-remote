@@ -203,6 +203,7 @@ function createRemoteServer({
   pollMs = 3000,
   heartbeatMs = 20000,
   onClientsChanged = null,
+  onRelayUpdated = null,
 }) {
   let activeToken = token || crypto.randomBytes(24).toString('hex');
   let pollTimer = null;
@@ -273,7 +274,7 @@ function createRemoteServer({
       sendJson(res, 200, {
         ok: true,
         service: 'cyber-pantheon-remote',
-        version: '1.6.0',
+        version: '1.7.0',
         wsClients: activeClients.size,
       });
       return;
@@ -318,6 +319,16 @@ function createRemoteServer({
 
     if (req.method === 'GET' && pathname === '/api/clients') {
       sendJson(res, 200, { ok: true, count: activeClients.size, clients: getClients() });
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/relay-log') {
+      const limit = Math.max(1, Math.min(50, Number(parsedUrl.searchParams.get('limit') || 20)));
+      const entries =
+        typeof store.getRecentRelayEntries === 'function'
+          ? store.getRecentRelayEntries(limit)
+          : [];
+      sendJson(res, 200, { ok: true, count: entries.length, entries });
       return;
     }
 
@@ -476,6 +487,13 @@ function createRemoteServer({
             files: savedFiles,
             ts: Date.now(),
           });
+          if (typeof onRelayUpdated === 'function') {
+            try {
+              onRelayUpdated({ conversationId: cid, username });
+            } catch {
+              // Ignore listener errors
+            }
+          }
         }
       }
 
@@ -524,6 +542,13 @@ function createRemoteServer({
           text: finalPrompt,
           ts: Date.now(),
         });
+        if (typeof onRelayUpdated === 'function') {
+          try {
+            onRelayUpdated({ conversationId: cid, username });
+          } catch {
+            // Ignore listener errors
+          }
+        }
       }
       sendJson(res, result.status || (result.ok ? 200 : 500), result);
       return;

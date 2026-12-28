@@ -8,6 +8,7 @@ const { createAntigravityStore } = require('./antigravityStore');
 const { createRemoteServer } = require('./remoteServer');
 
 let serverInstance = null;
+let storeInstance = null;
 let isRunning = false;
 let currentPort = 48731;
 let currentHost = '0.0.0.0';
@@ -76,14 +77,19 @@ async function startServer() {
         ...payload,
         ts: Date.now(),
       });
+      void sidebarProvider?.refresh();
     },
   });
+  storeInstance = store;
   serverInstance = createRemoteServer({
     store,
     token,
     host: currentHost,
     port: currentPort,
     onClientsChanged: () => {
+      void sidebarProvider?.refresh();
+    },
+    onRelayUpdated: () => {
       void sidebarProvider?.refresh();
     },
   });
@@ -135,6 +141,7 @@ class RemoteSidebarProvider {
     webviewView.webview.onDidReceiveMessage(async (msg) => {
       if (msg.cmd === 'start') await startServer();
       if (msg.cmd === 'stop') await stopServer();
+      if (msg.cmd === 'refreshRelay') await this.refresh();
       if (msg.cmd === 'regen') await regenerateToken();
       if (msg.cmd === 'kick' && typeof msg.username === 'string') {
         const kicked = serverInstance?.kickClient(msg.username);
@@ -182,6 +189,56 @@ class RemoteSidebarProvider {
     }
     const masked = currentToken ? `${currentToken.slice(0, 6)}••••••${currentToken.slice(-4)}` : '—';
     const clientList = serverInstance ? serverInstance.getClients() : [];
+    const relayEntries = storeInstance ? storeInstance.getRecentRelayEntries(15) : [];
+
+    const formatRelayTime = (iso) => {
+      if (!iso) return '';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return '';
+      const now = new Date();
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mm = String(d.getMinutes()).padStart(2, '0');
+      const sameDay =
+        d.getFullYear() === now.getFullYear() &&
+        d.getMonth() === now.getMonth() &&
+        d.getDate() === now.getDate();
+      if (sameDay) return `${hh}:${mm}`;
+      const mo = String(d.getMonth() + 1).padStart(2, '0');
+      const dd = String(d.getDate()).padStart(2, '0');
+      return `${mo}/${dd} ${hh}:${mm}`;
+    };
+
+    const relayHtml =
+      relayEntries.length === 0
+        ? '<div class="muted" style="padding:6px 0;">尚無透過手機發送的中繼紀錄。</div>'
+        : relayEntries
+            .map((entry) => {
+              const isUser = String(entry.role).toLowerCase() === 'user';
+              const roleBadge = isUser
+                ? '<span class="relay-role relay-user">📱 Mobile</span>'
+                : '<span class="relay-role relay-ai">🤖 AI Reply</span>';
+              const timeStr = escapeHtml(formatRelayTime(entry.timestamp));
+              const titleStr = escapeHtml(entry.title || entry.shortId);
+              const fullText = String(entry.text || '').trim();
+              const isLong = !isUser && fullText.length > 110;
+              const preview = escapeHtml(
+                fullText.length > 110 ? `${fullText.slice(0, 110)}…` : fullText
+              );
+              const bodyHtml = isLong
+                ? `<details class="relay-details">
+                     <summary>${preview}</summary>
+                     <div class="relay-full">${escapeHtml(fullText)}</div>
+                   </details>`
+                : `<div class="relay-text">${escapeHtml(fullText)}</div>`;
+              return `<div class="relay-row">
+                <div class="relay-head">
+                  <div>${roleBadge} <span class="relay-conv">${titleStr}</span></div>
+                  <span class="relay-time">${timeStr}</span>
+                </div>
+                ${bodyHtml}
+              </div>`;
+            })
+            .join('');
 
     const clientsHtml =
       clientList.length === 0
@@ -230,6 +287,18 @@ class RemoteSidebarProvider {
   .client-meta { min-width: 0; }
   .client-name { font-weight: 600; color: #f4ead8; word-break: break-word; }
   .muted { color: #a796b5; font-size: 11px; }
+  .relay-row { padding: 8px 0; border-top: 1px solid #332445; }
+  .relay-row:first-of-type { border-top: none; }
+  .relay-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }
+  .relay-role { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 700; }
+  .relay-user { background: rgba(251, 114, 153, 0.2); color: #fb7299; border: 1px solid rgba(251, 114, 153, 0.45); }
+  .relay-ai { background: rgba(79, 172, 254, 0.18); color: #7dd3fc; border: 1px solid rgba(79, 172, 254, 0.45); }
+  .relay-conv { font-size: 11px; font-weight: 600; color: #e2e8f0; }
+  .relay-time { font-size: 10.5px; color: #94a3b8; white-space: nowrap; }
+  .relay-text { font-size: 12px; color: #f4ead8; white-space: pre-wrap; word-break: break-word; line-height: 1.4; }
+  .relay-details summary { font-size: 12px; color: #cbd5e1; cursor: pointer; line-height: 1.4; }
+  .relay-full { margin-top: 6px; padding: 8px; background: #17111f; border-radius: 6px; font-size: 11.5px; color: #f4ead8; white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow-y: auto; }
+  .mini-btn { padding: 2px 8px; font-size: 10.5px; }
 </style>
 </head>
 <body>
@@ -254,6 +323,13 @@ class RemoteSidebarProvider {
       <strong>Connected Clients (${clientList.length})</strong>
     </div>
     ${clientsHtml}
+  </div>
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+      <strong>📱 Mobile Relay Log (${relayEntries.length})</strong>
+      <button class="mini-btn" onclick="send('refreshRelay')">Refresh</button>
+    </div>
+    ${relayHtml}
   </div>
   <div class="card">
     <strong>Scan with Flutter App</strong>

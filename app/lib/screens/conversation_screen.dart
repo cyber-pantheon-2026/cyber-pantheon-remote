@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show FontFeature;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
@@ -625,7 +626,10 @@ class _ConversationScreenState extends State<ConversationScreen>
     final isSystem = isSystemNoiseMessage(msg);
     final isFolded = _foldedMessageKeys.contains(msgKey);
     final cleanedText = cleanDisplayMessageText(msg);
-    final relTime = formatRelativeTime(msg.timestamp);
+    final resolvedTs = (msg.timestamp != null && msg.timestamp!.trim().isNotEmpty)
+        ? msg.timestamp
+        : extractMetadataTimestamp(msg.text);
+    final timeLabel = formatChatMessageTime(resolvedTs);
 
     final mdStyle = MarkdownStyleSheet.fromTheme(Theme.of(context)).copyWith(
       p: const TextStyle(fontSize: 13.5, height: 1.45, color: Color(0xFFF4EAD8)),
@@ -705,16 +709,6 @@ class _ConversationScreenState extends State<ConversationScreen>
                             : (isSystem ? Colors.white54 : const Color(0xFF4FACFE)),
                       ),
                     ),
-                    if (relTime.isNotEmpty) ...[
-                      const SizedBox(width: 6),
-                      Text(
-                        '· $relTime',
-                        style: TextStyle(
-                          fontSize: 10,
-                          color: Colors.white.withValues(alpha: 0.48),
-                        ),
-                      ),
-                    ],
                     if (isFolded && msg.images.isNotEmpty) ...[
                       const SizedBox(width: 8),
                       Container(
@@ -734,6 +728,17 @@ class _ConversationScreenState extends State<ConversationScreen>
                       ),
                     ],
                     const Spacer(),
+                    if (timeLabel.isNotEmpty) ...[
+                      Text(
+                        timeLabel,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: Colors.white.withValues(alpha: 0.45),
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
                     Icon(
                       isFolded ? Icons.expand_more_rounded : Icons.expand_less_rounded,
                       size: 18,
@@ -763,13 +768,14 @@ class _ConversationScreenState extends State<ConversationScreen>
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    MarkdownBody(
-                      data: autoLinkBareUrlsForMarkdown(cleanedText),
-                      selectable: true,
-                      extensionSet: md.ExtensionSet.gitHubWeb,
-                      styleSheet: mdStyle,
-                      onTapLink: _handleLinkTap,
-                    ),
+                    if (cleanedText.isNotEmpty)
+                      MarkdownBody(
+                        data: autoLinkBareUrlsForMarkdown(cleanedText),
+                        selectable: true,
+                        extensionSet: md.ExtensionSet.gitHubWeb,
+                        styleSheet: mdStyle,
+                        onTapLink: _handleLinkTap,
+                      ),
                     if (msg.images.isNotEmpty)
                       InlineImageStrip(
                         images: msg.images,
