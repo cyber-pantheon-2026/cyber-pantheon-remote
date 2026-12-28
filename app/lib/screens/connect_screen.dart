@@ -305,11 +305,13 @@ class _ConnectScreenState extends State<ConnectScreen> {
       _error = null;
     });
 
+    final clientId = await _kvStore.getOrCreateClientId();
     final config = ServerConfig(
       baseUrl: baseUrl,
       port: port,
       token: token,
       username: username,
+      clientId: clientId,
     );
     final api = RemoteApiClient(config);
 

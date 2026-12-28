@@ -82,6 +82,20 @@ jobs:
           inject = '\n'.join(p for p in perms if p not in txt)
           if inject:
               txt = txt.replace('<application', inject + '\n    <application', 1)
+          if '<queries>' not in txt:
+              queries_block = (
+                  '    <queries>\n'
+                  '        <intent>\n'
+                  '            <action android:name="android.intent.action.VIEW" />\n'
+                  '            <data android:scheme="https" />\n'
+                  '        </intent>\n'
+                  '        <intent>\n'
+                  '            <action android:name="android.intent.action.VIEW" />\n'
+                  '            <data android:scheme="http" />\n'
+                  '        </intent>\n'
+                  '    </queries>\n'
+              )
+              txt = txt.replace('<application', queries_block + '    <application', 1)
           if 'usesCleartextTraffic' not in txt:
               txt = txt.replace(
                   '<application',
@@ -205,6 +219,11 @@ jobs:
           \t<string>Select photos and screenshots to upload to your Antigravity conversation.</string>
           \t<key>NSLocalNetworkUsageDescription</key>
           \t<string>Scan your local Wi-Fi network to discover your Antigravity IDE Remote Server.</string>
+          \t<key>LSApplicationQueriesSchemes</key>
+          \t<array>
+          \t\t<string>https</string>
+          \t\t<string>http</string>
+          \t</array>
           \t<key>NSAppTransportSecurity</key>
           \t<dict>
           \t\t<key>NSAllowsArbitraryLoads</key>
@@ -292,18 +311,16 @@ jobs:
             Direct-connection remote control suite for **Antigravity IDE** (LAN IP / DDNS + Router Port Forwarding, default port `48731`, zero relay servers).
 
             ### What's New in ${{ github.ref_name }}
-            - **Clean Minimal Connect Screen**: Removed all embedded host cards, LAN panels, and extra save buttons from the main login screen; placed sleek icon-only triggers beside `Server IP / URL` and `Bearer Access Token`.
-            - **Dual Modal Popups + Second-Layer Add KV**:
-              - **IP Picker Modal**: Tab 1 `已保存 (Saved)` with `+ 新增` second-layer modal, Select icon, and red Trash Delete icon; Tab 2 `LAN 掃描` with manual trigger, Remote Server detection, Select icon, and green Save/Unsave Toggle icon (`key = ip, value = ip`).
-              - **Token Picker Modal**: Unified Saved list with `+ 新增` second-layer modal, masked display, Select icon, and red Trash Delete icon.
-            - **Independent Local KV Stores (`savedIps` & `savedTokens`) + Key Auto-Matching**: Selecting an IP auto-fills its Token ONLY when a matching key exists in `savedTokens`; unsaved raw login tokens never auto-fill on next launch (Placeholder Only).
-            - **Post-Login Save Prompt Modal**: After successful login with an unsaved IP or Token, prompts the user to optionally save under a shared `Key` name (`Confirm`).
-            - **Terminal `>_` Developer App Icon**: Android Legacy + Adaptive API 26+ (`#0B0F1F` + 66% safe-zone foreground), iOS 19-size `AppIcon.appiconset`, and `512×512` Google Play Store icon.
+            - **Fixed `ANTIGRAVITY_LS_UNAVAILABLE` on Message Send (Extension v1.6.0)**: Upgraded `antigravityStore.js` with dynamic LS discovery + automatic official `agy` CLI execution fallback (zero dependency on Extension Host env vars), relay message merging, and detailed OutputChannel diagnostics.
+            - **Seamless Auto-Reconnect & Connected Clients Reliability**: Persistent per-device `clientId` session reclaim (`4000 SESSION_REPLACED`), 20s WebSocket Ping/Pong heartbeat, `WidgetsBindingObserver` (`AppLifecycleState.resumed`) wake-from-sleep auto-reconnect, and exponential backoff with live status indicator (`重連中… → 已連線`).
+            - **Clickable Markdown & Bare URLs (`url_launcher`)**: Enabled GitHub Web autolink extension + Android `<queries>` & iOS `LSApplicationQueriesSchemes` so both `[label](https://...)` and bare `https://...` URLs open cleanly in the external browser, while local `file://` image links open directly in the fullscreen pinch-zoom Lightbox!
+            - **Clean Chat by Default (Hide `GENERIC` System Cards)**: Filters out noisy `GENERIC` / `SYSTEM_MESSAGE` / `CHECKPOINT` cards by default with a top-right toggle to show them on demand.
+            - **Fold In / Fold Out Message Cards & True Bottom-Anchored Scrolling (`reverse: true`)**: Tap any message header to fold long messages into a 2-line preview; switched chat `ListView` to `reverse: true` so opening any conversation lands 100% accurately at the bottom of the newest message even as images load asynchronously.
 
             ### Included Assets
-            - **`cyber-pantheon-remote-android.aab`** — Google Play Store Android App Bundle (`io.github.cyberpantheon2026.remote`)
-            - **`cyber-pantheon-remote-android.apk`** — Direct-install Android APK (with new Terminal `>_` launcher icon)
-            - **`cyber-pantheon-remote-*.vsix`** — Antigravity IDE / VS Code extension (Secure Media API & Live Quota)
+            - **`cyber-pantheon-remote-android.aab`** — Google Play Store Android App Bundle (`io.github.cyberpantheon2026.remote`, `versionCode 8`)
+            - **`cyber-pantheon-remote-android.apk`** — Direct-install Android APK (v1.6.0)
+            - **`cyber-pantheon-remote-1.6.0.vsix`** — Antigravity IDE / VS Code extension (v1.6.0 with `agy` CLI dispatch & heartbeat)
           files: |
             dist/cyber-pantheon-remote-android.aab
             dist/cyber-pantheon-remote-android.apk

@@ -128,6 +128,15 @@ function extractUsername(req, parsedUrl) {
   return String(raw).trim().slice(0, 48);
 }
 
+function extractClientId(req, parsedUrl) {
+  const headerCid = req.headers['x-remote-client-id'];
+  const raw =
+    typeof headerCid === 'string' && headerCid.trim()
+      ? headerCid
+      : parsedUrl.searchParams.get('clientId') || '';
+  return String(raw).trim().slice(0, 64);
+}
+
 function normalizeClientIp(req) {
   const fwd = req.headers['x-forwarded-for'];
   if (typeof fwd === 'string' && fwd.trim()) {
@@ -192,11 +201,13 @@ function createRemoteServer({
   host = '0.0.0.0',
   port = 48731,
   pollMs = 3000,
+  heartbeatMs = 20000,
   onClientsChanged = null,
 }) {
   let activeToken = token || crypto.randomBytes(24).toString('hex');
   let pollTimer = null;
-  // Map<lowercaseUsername, { username, ip, connectedAt, ws }>
+  let heartbeatTimer = null;
+  // Map<lowercaseUsername, { username, ip, clientId, connectedAt, isAlive, ws }>
   const activeClients = new Map();
 
   function notifyClientsChanged() {
@@ -262,7 +273,7 @@ function createRemoteServer({
       sendJson(res, 200, {
         ok: true,
         service: 'cyber-pantheon-remote',
-        version: '1.3.0',
+        version: '1.6.0',
         wsClients: activeClients.size,
       });
       return;
@@ -287,16 +298,22 @@ function createRemoteServer({
     }
 
     // Pre-connect uniqueness verification (used by ConnectScreen before opening WS)
+    const clientId = extractClientId(req, parsedUrl);
     const checkUnique =
       req.headers['x-remote-check-unique'] === '1' ||
       parsedUrl.searchParams.get('checkUnique') === '1';
-    if (checkUnique && activeClients.has(username.toLowerCase())) {
-      sendJson(res, 409, {
-        ok: false,
-        error: 'USERNAME_IN_USE',
-        message: `Username "${username}" is already connected.`,
-      });
-      return;
+    if (checkUnique) {
+      const existing = activeClients.get(username.toLowerCase());
+      const sameDevice = Boolean(clientId && existing?.clientId && existing.clientId === clientId);
+      const isStale = existing && existing.ws.readyState !== 1;
+      if (existing && !sameDevice && !isStale) {
+        sendJson(res, 409, {
+          ok: false,
+          error: 'USERNAME_IN_USE',
+          message: `Username "${username}" is already connected.`,
+        });
+        return;
+      }
     }
 
     if (req.method === 'GET' && pathname === '/api/clients') {
@@ -367,7 +384,7 @@ function createRemoteServer({
     const convMatch = pathname.match(/^\/api\/conversations\/([^/]+)$/);
     if (req.method === 'GET' && convMatch) {
       const cid = decodeURIComponent(convMatch[1]);
-      const limit = Math.max(1, Math.min(100, Number(parsedUrl.searchParams.get('limit') || 20)));
+      const limit = Math.max(1, Math.min(200, Number(parsedUrl.searchParams.get('limit') || 60)));
       const detail = store.getConversationDetail(cid, limit);
       if (!detail) {
         sendJson(res, 404, { ok: false, error: 'CONVERSATION_NOT_FOUND' });
@@ -526,8 +543,9 @@ function createRemoteServer({
       return;
     }
     const username = extractUsername(req, parsedUrl);
+    const clientId = extractClientId(req, parsedUrl);
     wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit('connection', ws, req, username);
+      wss.emit('connection', ws, req, username, clientId);
     });
   });
 
@@ -540,25 +558,55 @@ function createRemoteServer({
     }
   }
 
-  wss.on('connection', (ws, req, username) => {
+  wss.on('connection', (ws, req, username, clientId = '') => {
     if (!username) {
       ws.close(4008, 'USERNAME_REQUIRED');
       return;
     }
     const key = username.toLowerCase();
-    if (activeClients.has(key)) {
-      ws.close(4009, 'USERNAME_IN_USE');
-      return;
+    const existing = activeClients.get(key);
+    if (existing) {
+      const sameDevice = Boolean(clientId && existing.clientId && existing.clientId === clientId);
+      const isStale = existing.ws.readyState !== 1;
+      if (sameDevice || isStale) {
+        try {
+          existing.ws.close(4000, 'SESSION_REPLACED');
+        } catch {
+          // Ignore already closed socket
+        }
+        activeClients.delete(key);
+      } else {
+        ws.close(4009, 'USERNAME_IN_USE');
+        return;
+      }
     }
 
     const entry = {
       username,
       ip: normalizeClientIp(req),
+      clientId,
       connectedAt: new Date().toISOString(),
+      isAlive: true,
       ws,
     };
     activeClients.set(key, entry);
     notifyClientsChanged();
+
+    ws.on('pong', () => {
+      entry.isAlive = true;
+    });
+
+    ws.on('message', (rawMsg) => {
+      entry.isAlive = true;
+      try {
+        const parsed = JSON.parse(String(rawMsg || ''));
+        if (parsed && parsed.type === 'ping' && ws.readyState === 1) {
+          ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+        }
+      } catch {
+        // Ignore non-JSON frames
+      }
+    });
 
     ws.send(
       JSON.stringify({
@@ -597,6 +645,29 @@ function createRemoteServer({
       }, pollMs);
       pollTimer.unref?.();
     }
+    if (heartbeatMs > 0) {
+      heartbeatTimer = setInterval(() => {
+        for (const [k, entry] of activeClients.entries()) {
+          if (!entry.isAlive || entry.ws.readyState !== 1) {
+            try {
+              entry.ws.terminate();
+            } catch {
+              // Ignore
+            }
+            activeClients.delete(k);
+            notifyClientsChanged();
+            continue;
+          }
+          entry.isAlive = false;
+          try {
+            entry.ws.ping();
+          } catch {
+            // Ignore
+          }
+        }
+      }, heartbeatMs);
+      heartbeatTimer.unref?.();
+    }
     const addr = httpServer.address();
     return { host, port: typeof addr === 'object' && addr ? addr.port : port };
   }
@@ -605,6 +676,10 @@ function createRemoteServer({
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
+    }
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
     }
     for (const entry of activeClients.values()) {
       try {
@@ -644,6 +719,7 @@ function createRemoteServer({
     getClientCount,
     getClients,
     kickClient,
+    broadcast,
     getToken: () => activeToken,
   };
 }

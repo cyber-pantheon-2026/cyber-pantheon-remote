@@ -1,11 +1,13 @@
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:cyber_pantheon_remote_app/main.dart';
 import 'package:cyber_pantheon_remote_app/models/remote_models.dart';
 import 'package:cyber_pantheon_remote_app/screens/connect_screen.dart';
+import 'package:cyber_pantheon_remote_app/screens/conversation_screen.dart';
 import 'package:cyber_pantheon_remote_app/services/image_cache_service.dart';
 import 'package:cyber_pantheon_remote_app/services/lan_scanner_service.dart';
 import 'package:cyber_pantheon_remote_app/services/remote_api.dart';
@@ -668,5 +670,150 @@ void main() {
 
     expect((await store.loadSavedIps())['StudioBox'], '192.168.50.77');
     expect((await store.loadSavedTokens())['StudioBox'], 'fresh-token-4455');
+  });
+
+  test('System noise filter, role labels, clean text, fold summary, and clientId WS URL', () {
+    const genericMsg = ConversationMessage(
+      role: 'GENERIC',
+      text: 'Created At: 2026-12-28 Showing binary file of type image/png',
+    );
+    const sysMsg = ConversationMessage(
+      role: 'SYSTEM_MESSAGE',
+      text: 'The following is a <SYSTEM_MESSAGE>',
+    );
+    const userMsg = ConversationMessage(
+      role: 'USER_INPUT',
+      text: '<USER_REQUEST>\nHello Cyber Pantheon!\n</USER_REQUEST>',
+    );
+    const aiMsg = ConversationMessage(
+      role: 'PLANNER_RESPONSE',
+      text: 'Visit [Docs](https://cyber-pantheon-2026.github.io) or https://example.com/demo',
+    );
+
+    expect(isSystemNoiseMessage(genericMsg), isTrue);
+    expect(isSystemNoiseMessage(sysMsg), isTrue);
+    expect(isSystemNoiseMessage(userMsg), isFalse);
+    expect(isSystemNoiseMessage(aiMsg), isFalse);
+
+    expect(displayRoleLabel(userMsg), 'YOU');
+    expect(displayRoleLabel(aiMsg), 'ASSISTANT');
+    expect(cleanDisplayMessageText(userMsg), 'Hello Cyber Pantheon!');
+    expect(summarizeForFold('# Title\n\n**Hello** [World](https://a.b)'), 'Title Hello World');
+    expect(
+      autoLinkBareUrlsForMarkdown('線上開玩：https://cyber-pantheon-2026.github.io/gemini-academy/ 與 `https://code.skip`'),
+      '線上開玩：[https://cyber-pantheon-2026.github.io/gemini-academy/](https://cyber-pantheon-2026.github.io/gemini-academy/) 與 `https://code.skip`',
+    );
+
+    const withCid = ServerConfig(
+      baseUrl: 'http://192.168.1.50',
+      port: 48731,
+      token: 'tok',
+      username: 'Phone',
+      clientId: 'dev-1234',
+    );
+    expect(
+      withCid.resolvedWsUrl,
+      'ws://192.168.1.50:48731/ws?token=tok&username=Phone&clientId=dev-1234',
+    );
+  });
+
+  testWidgets('ConversationScreen hides GENERIC by default, supports Fold In/Out, reverse bottom scroll, and clickable links', (tester) async {
+    final openedUrls = <Uri>[];
+    final openedImages = <ImageAttachmentRef>[];
+
+    const conv = ConversationItem(
+      id: 'conv-chat-1',
+      shortId: 'conv-cha',
+      title: 'Orchestrator',
+      preview: 'Testing v1.6.0 chat UX',
+      workspace: 'VideoIdea',
+      projectName: 'cyber_pantheon',
+      state: 'idle',
+    );
+
+    final messages = [
+      const ConversationMessage(
+        role: 'USER_INPUT',
+        text: '<USER_REQUEST>\nPlease deploy v2.4 and share links\n</USER_REQUEST>',
+        timestamp: '2026-12-28T05:00:00Z',
+      ),
+      const ConversationMessage(
+        role: 'GENERIC',
+        text: 'Created At: 2026-12-28T05:01:00Z Showing binary file of type image/png',
+        timestamp: '2026-12-28T05:01:00Z',
+      ),
+      const ConversationMessage(
+        role: 'PLANNER_RESPONSE',
+        text: 'Deployed! Open [Live App](https://cyber-pantheon-2026.github.io/gemini-academy/) '
+            'or inspect [preview.png](file:///media/proj/preview.png) and bare URL https://example.org/docs',
+        timestamp: '2026-12-28T05:02:00Z',
+      ),
+    ];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(),
+        home: ConversationScreen(
+          config: const ServerConfig(
+            baseUrl: 'http://127.0.0.1',
+            port: 48731,
+            token: 'tok',
+            username: 'MasterPhone',
+          ),
+          conversation: conv,
+          initialMessages: messages,
+          externalUrlLauncher: (uri) async {
+            openedUrls.add(uri);
+            return true;
+          },
+          localImageOpener: (ctx, ref) async {
+            openedImages.add(ref);
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. Reverse ListView anchored at bottom (offset 0.0)
+    final listView = tester.widget<ListView>(find.byKey(const Key('chat_message_listview')));
+    expect(listView.reverse, isTrue);
+
+    // 2. GENERIC card is hidden by default
+    expect(find.textContaining('Showing binary file'), findsNothing);
+    expect(find.text('YOU'), findsOneWidget);
+    expect(find.text('ASSISTANT'), findsOneWidget);
+
+    // 3. Fold In / Out by tapping message header (chronoIdx 1 is the ASSISTANT message in visibleMessages)
+    await tester.tap(find.byKey(const Key('msg_fold_header_1')));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.expand_more_rounded), findsOneWidget);
+
+    // Tap header again to Fold Out (expand)
+    await tester.tap(find.byKey(const Key('msg_fold_header_1')));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.expand_more_rounded), findsNothing);
+
+    // 4. Toggle "Show System / GENERIC" from top-right menu reveals GENERIC card
+    await tester.tap(find.byKey(const Key('chat_options_menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('chat_toggle_system_item')));
+    await tester.pumpAndSettle();
+    expect(find.text('GENERIC (SYSTEM)'), findsOneWidget);
+    expect(find.textContaining('Showing binary file'), findsOneWidget);
+
+    // 5. Verify Markdown onTapLink routes external URLs & local image links properly
+    final mdBodies = tester.widgetList<MarkdownBody>(find.byType(MarkdownBody)).toList();
+    expect(mdBodies, isNotEmpty);
+    final aiMd = mdBodies.firstWhere((m) => m.data.contains('gemini-academy'));
+    expect(aiMd.onTapLink, isNotNull);
+    aiMd.onTapLink!('Live App', 'https://cyber-pantheon-2026.github.io/gemini-academy/', '');
+    await tester.pumpAndSettle();
+    expect(openedUrls.length, 1);
+    expect(openedUrls.first.toString(), 'https://cyber-pantheon-2026.github.io/gemini-academy/');
+
+    aiMd.onTapLink!('preview.png', 'file:///media/proj/preview.png', '');
+    await tester.pumpAndSettle();
+    expect(openedImages.length, 1);
+    expect(openedImages.first.path, '/media/proj/preview.png');
   });
 }

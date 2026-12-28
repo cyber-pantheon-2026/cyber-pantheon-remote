@@ -13,6 +13,14 @@ let currentPort = 48731;
 let currentHost = '0.0.0.0';
 let currentToken = '';
 let sidebarProvider = null;
+let outputChannel = null;
+
+function logInfo(msg) {
+  if (!outputChannel) {
+    outputChannel = vscode.window.createOutputChannel('Cyber Pantheon Remote');
+  }
+  outputChannel.appendLine(`[${new Date().toISOString()}] ${msg}`);
+}
 
 function escapeHtml(str) {
   return String(str || '')
@@ -53,6 +61,22 @@ async function startServer() {
   const store = createAntigravityStore({
     getAllowedMediaRoots: () =>
       (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath),
+    getLsConfig: () => {
+      const liveCfg = vscode.workspace.getConfiguration('cyberPantheonRemote');
+      return {
+        lsAddress: liveCfg.get('lsAddress') || '',
+        csrfToken: liveCfg.get('csrfToken') || '',
+        agyPath: liveCfg.get('agyPath') || '',
+      };
+    },
+    log: logInfo,
+    onRemoteReply: (payload) => {
+      serverInstance?.broadcast({
+        type: 'remote_reply',
+        ...payload,
+        ts: Date.now(),
+      });
+    },
   });
   serverInstance = createRemoteServer({
     store,
@@ -103,6 +127,11 @@ class RemoteSidebarProvider {
   resolveWebviewView(webviewView) {
     this._view = webviewView;
     webviewView.webview.options = { enableScripts: true };
+    webviewView.onDidChangeVisibility(() => {
+      if (webviewView.visible) {
+        void this.refresh();
+      }
+    });
     webviewView.webview.onDidReceiveMessage(async (msg) => {
       if (msg.cmd === 'start') await startServer();
       if (msg.cmd === 'stop') await stopServer();

@@ -69,6 +69,7 @@ class _BootstrapGateState extends State<_BootstrapGate> {
           port: last.port,
           token: last.resolvedToken,
           username: last.username.trim(),
+          clientId: last.clientId,
         );
       }
       _loaded = true;

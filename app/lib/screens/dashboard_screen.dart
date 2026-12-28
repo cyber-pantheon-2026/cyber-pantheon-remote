@@ -28,22 +28,35 @@ class DashboardScreen extends StatefulWidget {
   State<DashboardScreen> createState() => _DashboardScreenState();
 }
 
-class _DashboardScreenState extends State<DashboardScreen> {
+enum _WsConnState { connecting, connected, reconnecting, offline }
+
+class _DashboardScreenState extends State<DashboardScreen>
+    with WidgetsBindingObserver {
   late final RemoteApiClient _api;
   WebSocketChannel? _channel;
   StreamSubscription<dynamic>? _wsSub;
   Timer? _quotaTimer;
+  Timer? _reconnectTimer;
+  Timer? _pingTimer;
+  final StreamController<Map<String, dynamic>> _wsEventsController =
+      StreamController<Map<String, dynamic>>.broadcast();
+
   RemoteStatus? _status;
   bool _loading = true;
   bool _quotaRefreshing = false;
-  bool _wsConnected = false;
+  _WsConnState _wsState = _WsConnState.connecting;
+  int _reconnectAttempts = 0;
+  DateTime? _lastWsActivity;
   bool _navigatedOut = false;
   bool _promptShown = false;
   String? _error;
 
+  bool get _wsConnected => _wsState == _WsConnState.connected;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _api = RemoteApiClient(widget.config);
     _refresh(refreshQuota: true);
     _connectWs();
@@ -52,11 +65,61 @@ class _DashboardScreenState extends State<DashboardScreen> {
         _refresh(refreshQuota: true, silent: true);
       }
     });
+    _pingTimer = Timer.periodic(const Duration(seconds: 20), (_) {
+      if (!mounted || _navigatedOut) return;
+      _sendWsPing();
+    });
     if (widget.pendingSavePrompt != null && widget.pendingSavePrompt!.needsSave) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _maybeShowSavePrompt();
       });
     }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted && !_navigatedOut) {
+      // Phone woke from sleep/background: immediately re-handshake WS (re-register username) & refresh
+      _reconnectAttempts = 0;
+      _reconnectTimer?.cancel();
+      _connectWs(forceReconnect: true);
+      _refresh(refreshQuota: true, silent: true);
+    }
+  }
+
+  void _sendWsPing() {
+    if (_channel == null || !_wsConnected) {
+      if (_wsState == _WsConnState.offline) {
+        _scheduleReconnect();
+      }
+      return;
+    }
+    final last = _lastWsActivity;
+    if (last != null && DateTime.now().difference(last).inSeconds > 45) {
+      _connectWs(forceReconnect: true);
+      return;
+    }
+    try {
+      _channel!.sink.add(
+        jsonEncode({'type': 'ping', 'ts': DateTime.now().millisecondsSinceEpoch}),
+      );
+    } catch (_) {
+      _scheduleReconnect();
+    }
+  }
+
+  void _scheduleReconnect() {
+    if (!mounted || _navigatedOut) return;
+    if (_reconnectTimer?.isActive == true) return;
+    final delaySec = (1 << _reconnectAttempts.clamp(0, 3)).clamp(1, 8);
+    _reconnectAttempts = (_reconnectAttempts + 1).clamp(0, 6);
+    if (mounted) {
+      setState(() => _wsState = _WsConnState.reconnecting);
+    }
+    _reconnectTimer = Timer(Duration(seconds: delaySec), () {
+      if (!mounted || _navigatedOut) return;
+      _connectWs(forceReconnect: true);
+    });
   }
 
   Future<void> _maybeShowSavePrompt() async {
@@ -86,9 +149,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _quotaTimer?.cancel();
+    _reconnectTimer?.cancel();
+    _pingTimer?.cancel();
     _wsSub?.cancel();
     _channel?.sink.close();
+    _wsEventsController.close();
     super.dispose();
   }
 
@@ -159,21 +226,52 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
   }
 
-  void _connectWs() {
+  void _connectWs({bool forceReconnect = false}) {
+    if (_navigatedOut || !mounted) return;
+    if (!forceReconnect && _wsConnected) return;
+
+    _reconnectTimer?.cancel();
     _wsSub?.cancel();
-    _channel?.sink.close();
+    final prev = _channel;
+    _channel = null;
+    if (prev != null) {
+      try {
+        prev.sink.close();
+      } catch (_) {}
+    }
+
+    if (mounted) {
+      setState(() {
+        _wsState = _reconnectAttempts > 0 || forceReconnect
+            ? _WsConnState.reconnecting
+            : _WsConnState.connecting;
+      });
+    }
+
     try {
       final ch = _api.connectWebSocket();
       _channel = ch;
       _wsSub = ch.stream.listen(
         (event) {
-          if (!mounted) return;
+          if (!mounted || _channel != ch) return;
+          _lastWsActivity = DateTime.now();
           try {
             final decoded = jsonDecode(event.toString()) as Map<String, dynamic>;
+            final type = decoded['type'];
+            if (type == 'pong') {
+              if (!_wsConnected) {
+                setState(() => _wsState = _WsConnState.connected);
+              }
+              return;
+            }
+            if (type == 'remote_reply' || type == 'command_sent') {
+              _wsEventsController.add(decoded);
+            }
             final rawStatus = decoded['data'] ?? decoded['payload'];
-            if (decoded['type'] == 'status' && rawStatus is Map<String, dynamic>) {
+            if (type == 'status' && rawStatus is Map<String, dynamic>) {
+              _reconnectAttempts = 0;
               setState(() {
-                _wsConnected = true;
+                _wsState = _WsConnState.connected;
                 _status = RemoteStatus.fromJson(rawStatus);
               });
             }
@@ -182,25 +280,38 @@ class _DashboardScreenState extends State<DashboardScreen> {
           }
         },
         onError: (_) {
-          if (mounted) setState(() => _wsConnected = false);
+          if (!mounted || _channel != ch) return;
+          setState(() => _wsState = _WsConnState.reconnecting);
+          _scheduleReconnect();
         },
         onDone: () {
-          if (!mounted) return;
+          if (!mounted || _channel != ch) return;
           final code = ch.closeCode;
           final reason = ch.closeReason ?? '';
-          setState(() => _wsConnected = false);
 
+          if (code == 4000 || reason == 'SESSION_REPLACED') {
+            return;
+          }
           if (code == 4010 || reason == 'KICKED_BY_HOST') {
+            setState(() => _wsState = _WsConnState.offline);
             _returnToConnect(notice: '您已被電腦端管理員踢出連線');
           } else if (code == 4009 || reason == 'USERNAME_IN_USE') {
+            setState(() => _wsState = _WsConnState.offline);
             _returnToConnect(notice: '該 Username 已在線，請更換名稱');
           } else if (code == 4001) {
+            setState(() => _wsState = _WsConnState.offline);
             _returnToConnect(notice: 'Access Token 已重設，請重新掃碼連線', clearToken: true);
+          } else {
+            setState(() => _wsState = _WsConnState.reconnecting);
+            _scheduleReconnect();
           }
         },
       );
     } catch (_) {
-      if (mounted) setState(() => _wsConnected = false);
+      if (mounted) {
+        setState(() => _wsState = _WsConnState.reconnecting);
+        _scheduleReconnect();
+      }
     }
   }
 
@@ -211,6 +322,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           config: widget.config,
           conversation: item,
           allConversations: _status?.conversations ?? const [],
+          wsEvents: _wsEventsController.stream,
         ),
       ),
     );
@@ -276,11 +388,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 Icon(
                   Icons.circle,
                   size: 8,
-                  color: _wsConnected ? const Color(0xFF4ADE80) : Colors.amber,
+                  color: _wsState == _WsConnState.connected
+                      ? const Color(0xFF4ADE80)
+                      : (_wsState == _WsConnState.offline
+                          ? Colors.redAccent
+                          : Colors.amber),
                 ),
                 const SizedBox(width: 6),
                 Flexible(
                   child: Text(
+                    '${_wsState == _WsConnState.reconnecting ? '重連中… · ' : (_wsState == _WsConnState.connecting ? '連線中… · ' : '')}'
                     '${widget.config.username} @ ${status?.hostName ?? widget.config.resolvedHttpBase}',
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
@@ -297,7 +414,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
           IconButton(
             tooltip: 'Refresh',
             icon: const Icon(Icons.refresh),
-            onPressed: () => _refresh(refreshQuota: true),
+            onPressed: () {
+              if (!_wsConnected) _connectWs(forceReconnect: true);
+              _refresh(refreshQuota: true);
+            },
           ),
           PopupMenuButton<String>(
             tooltip: 'More options',

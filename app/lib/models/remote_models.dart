@@ -5,12 +5,14 @@ class ServerConfig {
   final int port;
   final String token;
   final String username;
+  final String clientId;
 
   const ServerConfig({
     required this.baseUrl,
     this.port = 48731,
     required this.token,
     required this.username,
+    this.clientId = '',
   });
 
   /// Builds normalized HTTP(S) base URL. If [baseUrl] already includes an explicit port
@@ -30,8 +32,11 @@ class ServerConfig {
     final wsBase = httpBase.startsWith('https://')
         ? httpBase.replaceFirst('https://', 'wss://')
         : httpBase.replaceFirst('http://', 'ws://');
+    final cidParam = clientId.trim().isNotEmpty
+        ? '&clientId=${Uri.encodeQueryComponent(clientId.trim())}'
+        : '';
     return '$wsBase/ws?token=${Uri.encodeQueryComponent(token)}'
-        '&username=${Uri.encodeQueryComponent(username.trim())}';
+        '&username=${Uri.encodeQueryComponent(username.trim())}$cidParam';
   }
 }
 
@@ -476,4 +481,101 @@ String formatQuotaReset(
     return '${hours}h ${mins}m ($hhmm)';
   }
   return '${mins}m ($hhmm)';
+}
+
+/// Returns true for user-authored messages across both Antigravity IDE transcripts
+/// (`USER_INPUT`) and standard chat roles (`user`).
+bool isUserMessageRole(String role) {
+  final r = role.trim().toLowerCase();
+  return r == 'user' || r == 'user_input';
+}
+
+/// Returns true for noisy internal/system cards (`GENERIC`, `SYSTEM_MESSAGE`, `CHECKPOINT`, etc.)
+/// that should be hidden by default in the chat transcript view.
+bool isSystemNoiseMessage(ConversationMessage msg) {
+  final upper = msg.role.trim().toUpperCase();
+  if (upper == 'GENERIC' ||
+      upper == 'SYSTEM_MESSAGE' ||
+      upper == 'CHECKPOINT' ||
+      upper == 'TOOL_RESULT' ||
+      upper == 'TOOL_CALL') {
+    return true;
+  }
+  if (upper == 'EVENT') {
+    final trimmed = msg.text.trim();
+    if (trimmed.startsWith('Created At:') ||
+        trimmed.startsWith('Showing binary file') ||
+        trimmed.startsWith('The following is a <SYSTEM_MESSAGE>')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Human-friendly badge label for a chat bubble header.
+String displayRoleLabel(ConversationMessage msg) {
+  final upper = msg.role.trim().toUpperCase();
+  if (upper == 'USER' || upper == 'USER_INPUT') return 'YOU';
+  if (upper == 'ASSISTANT' || upper == 'PLANNER_RESPONSE' || upper == 'MODEL') {
+    return 'ASSISTANT';
+  }
+  if (upper == 'GENERIC') return 'GENERIC (SYSTEM)';
+  return upper;
+}
+
+/// Strips internal XML wrappers like `<USER_REQUEST>` for clean Markdown rendering.
+String cleanDisplayMessageText(ConversationMessage msg) {
+  var text = msg.text.trim();
+  if (text.startsWith('<USER_REQUEST>')) {
+    text = text.replaceFirst(RegExp(r'^<USER_REQUEST>\s*'), '');
+    text = text.replaceFirst(RegExp(r'\s*</USER_REQUEST>$'), '');
+  }
+  return text.trim();
+}
+
+/// Converts bare `http://` and `https://` URLs (including those immediately following
+/// CJK punctuation like `：` or `（` where GFM autolink does not trigger) into explicit
+/// Markdown links `[url](url)`, while preserving fenced code blocks, inline code,
+/// and existing Markdown links/autolinks.
+String autoLinkBareUrlsForMarkdown(String markdown) {
+  if (!markdown.contains('http://') && !markdown.contains('https://')) {
+    return markdown;
+  }
+  final tokenRegex = RegExp(
+    r'```[\s\S]*?```'
+    r'|`[^`\n]+`'
+    r'|!?\[[^\]]*\]\([^)\s]+\)'
+    r'|<https?:\/\/[^\s<>]+>'
+    r'|(https?:\/\/[^\s<>()\[\]"`\x27\u3000-\u303F\uFF00-\uFFEF]+)',
+  );
+
+  return markdown.replaceAllMapped(tokenRegex, (m) {
+    final bareUrl = m.group(1);
+    if (bareUrl == null) {
+      // Matched code block, inline code, or already-formatted link -> keep untouched
+      return m.group(0)!;
+    }
+    var url = bareUrl;
+    var trailing = '';
+    while (url.isNotEmpty && '.,;:!?'.contains(url[url.length - 1])) {
+      trailing = url[url.length - 1] + trailing;
+      url = url.substring(0, url.length - 1);
+    }
+    if (url.isEmpty) return bareUrl;
+    return '[$url]($url)$trailing';
+  });
+}
+
+/// Produces a compact plain-text 1-2 line preview when a message card is folded.
+String summarizeForFold(String text, {int maxChars = 140}) {
+  var plain = text
+      .replaceAll(RegExp(r'```[\s\S]*?```'), ' [code] ')
+      .replaceAllMapped(RegExp(r'!?\[([^\]]*)\]\([^)]+\)'), (m) => m.group(1) ?? '')
+      .replaceAll(RegExp(r'[#*_`>]'), '')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+  if (plain.length > maxChars) {
+    plain = '${plain.substring(0, maxChars - 1)}…';
+  }
+  return plain.isEmpty ? '(空訊息)' : plain;
 }

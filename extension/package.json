@@ -2,7 +2,7 @@
   "name": "cyber-pantheon-remote",
   "displayName": "Cyber Pantheon Remote",
   "description": "Control and monitor your local Google Antigravity IDE workspaces, conversations, and quota from your phone (Flutter companion app) over LAN or Router Port Forwarding / DDNS.",
-  "version": "1.3.0",
+  "version": "1.6.0",
   "publisher": "cyber-pantheon-2026",
   "license": "MIT",
   "repository": {
@@ -86,13 +86,28 @@
           "type": "boolean",
           "default": true,
           "description": "Automatically start the remote server when Antigravity / VS Code launches."
+        },
+        "cyberPantheonRemote.agyPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional custom path to the Antigravity CLI (agy) binary used for quota & mobile message dispatch."
+        },
+        "cyberPantheonRemote.lsAddress": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Antigravity Language Server host:port override (falls back automatically to agy CLI when unset)."
+        },
+        "cyberPantheonRemote.csrfToken": {
+          "type": "string",
+          "default": "",
+          "description": "Optional CSRF token paired with cyberPantheonRemote.lsAddress."
         }
       }
     }
   },
   "scripts": {
     "test": "node --test test/server.test.mjs",
-    "package": "npx --yes @vscode/vsce package --no-dependencies --allow-missing-repository"
+    "package": "npx --yes @vscode/vsce package --allow-missing-repository"
   },
   "dependencies": {
     "qrcode": "^1.5.4",

@@ -460,34 +460,97 @@ function extractMessageText(obj) {
   return '';
 }
 
-function readRecentMessages(cid, brainDir, limit = 20) {
-  const file = path.join(brainDir, cid, '.system_generated', 'logs', 'transcript.jsonl');
-  if (!fs.existsSync(file)) return [];
+function readRelayMessages(cid, brainDir) {
+  const relayFile = path.join(brainDir, cid, '.user_uploaded', 'remote_relay.jsonl');
+  if (!fs.existsSync(relayFile)) return [];
   try {
-    const lines = fs.readFileSync(file, 'utf8').trim().split('\n');
-    const messages = [];
-    for (let i = Math.max(0, lines.length - 120); i < lines.length; i++) {
+    const lines = fs.readFileSync(relayFile, 'utf8').trim().split('\n');
+    const out = [];
+    for (const line of lines) {
+      if (!line.trim()) continue;
       try {
-        const obj = JSON.parse(lines[i]);
-        const role = obj.role || obj.type || obj.sender || 'event';
-        const fullText = extractMessageText(obj);
-        if (!fullText) continue;
-        const images = extractImageRefsFromText(fullText);
-        messages.push({
-          role: String(role),
-          text: fullText.length > 2400 ? `${fullText.slice(0, 2400)}…` : fullText,
-          images,
-          timestamp: obj.timestamp || obj.created_at || null,
+        const obj = JSON.parse(line);
+        if (!obj || typeof obj.text !== 'string' || !obj.text.trim()) continue;
+        out.push({
+          role: String(obj.role || 'assistant'),
+          text: obj.text,
+          images: extractImageRefsFromText(obj.text),
+          timestamp: obj.timestamp || null,
           model: obj.model || null,
+          source: 'remote_relay',
         });
       } catch {
-        // Skip invalid line
+        // Ignore malformed line
       }
     }
-    return messages.slice(-limit);
+    return out;
   } catch {
     return [];
   }
+}
+
+function appendRelayMessage(cid, brainDir, entry) {
+  try {
+    const dir = path.join(brainDir, cid, '.user_uploaded');
+    fs.mkdirSync(dir, { recursive: true });
+    const relayFile = path.join(dir, 'remote_relay.jsonl');
+    const record = {
+      role: entry.role || 'user',
+      text: String(entry.text || '').trim(),
+      timestamp: entry.timestamp || new Date().toISOString(),
+      model: entry.model || null,
+      deliveryMethod: entry.deliveryMethod || 'agy_cli',
+    };
+    if (!record.text) return;
+    fs.appendFileSync(relayFile, `${JSON.stringify(record)}\n`, 'utf8');
+  } catch {
+    // Non-fatal relay log failure
+  }
+}
+
+function readRecentMessages(cid, brainDir, limit = 50) {
+  const file = path.join(brainDir, cid, '.system_generated', 'logs', 'transcript.jsonl');
+  const messages = [];
+  if (fs.existsSync(file)) {
+    try {
+      const lines = fs.readFileSync(file, 'utf8').trim().split('\n');
+      for (let i = Math.max(0, lines.length - 400); i < lines.length; i++) {
+        try {
+          const obj = JSON.parse(lines[i]);
+          const role = obj.role || obj.type || obj.sender || 'event';
+          const fullText = extractMessageText(obj);
+          if (!fullText) continue;
+          const images = extractImageRefsFromText(fullText);
+          messages.push({
+            role: String(role),
+            text: fullText.length > 3600 ? `${fullText.slice(0, 3600)}…` : fullText,
+            images,
+            timestamp: obj.timestamp || obj.created_at || null,
+            model: obj.model || null,
+          });
+        } catch {
+          // Skip invalid line
+        }
+      }
+    } catch {
+      // Ignore read error
+    }
+  }
+
+  const relayMsgs = readRelayMessages(cid, brainDir);
+  if (relayMsgs.length > 0) {
+    messages.push(...relayMsgs);
+    messages.sort((a, b) => {
+      const ta = a.timestamp ? Date.parse(a.timestamp) : 0;
+      const tb = b.timestamp ? Date.parse(b.timestamp) : 0;
+      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
+        return ta - tb;
+      }
+      return 0;
+    });
+  }
+
+  return messages.slice(-limit);
 }
 
 function normalizeState(rawStatus, isLive) {
@@ -659,45 +722,278 @@ function createAntigravityStore(overrides = {}) {
     };
   }
 
+  const log = typeof overrides.log === 'function' ? overrides.log : () => {};
+  const onRemoteReply =
+    typeof overrides.onRemoteReply === 'function' ? overrides.onRemoteReply : () => {};
+
+  function resolveLsConfig() {
+    const dynamic =
+      typeof overrides.getLsConfig === 'function' ? overrides.getLsConfig() || {} : {};
+    const lsAddr = String(dynamic.lsAddress || process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
+    const csrf = String(dynamic.csrfToken || process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+    const agyOverride = String(dynamic.agyPath || '').trim();
+    return {
+      lsAddr,
+      csrf,
+      effectiveAgyBin: agyOverride || agyBin,
+    };
+  }
+
+  function execAgyPrint(binPath, args, timeoutMs = 120_000) {
+    if (typeof overrides.runAgyPrint === 'function') {
+      return overrides.runAgyPrint(binPath, args);
+    }
+    return new Promise((resolve) => {
+      execFile(
+        binPath,
+        args,
+        {
+          encoding: 'utf8',
+          timeout: timeoutMs,
+          maxBuffer: 4 * 1024 * 1024,
+        },
+        (err, stdout, stderr) => {
+          const rawOut = String(stdout || '').trim();
+          const rawErr = String(stderr || '').trim();
+          let parsed = null;
+          const jsonIdx = rawOut.indexOf('{');
+          if (jsonIdx >= 0) {
+            try {
+              parsed = JSON.parse(rawOut.slice(jsonIdx));
+            } catch {
+              // Keep rawOut
+            }
+          }
+          resolve({
+            code: err ? err.code || 1 : 0,
+            enoent: Boolean(err && err.code === 'ENOENT'),
+            stdout: rawOut,
+            stderr: rawErr,
+            parsed,
+            errorMessage: err ? err.message : '',
+          });
+        }
+      );
+    });
+  }
+
+  function buildAddDirArgs(cid) {
+    const dirs = new Set();
+    const uploadDir = path.join(paths.brainDir, cid, '.user_uploaded');
+    if (fs.existsSync(uploadDir)) dirs.add(uploadDir);
+    for (const r of getAllowedMediaRoots()) {
+      if (r && r !== paths.brainDir && fs.existsSync(r)) {
+        dirs.add(r);
+        if (dirs.size >= 4) break;
+      }
+    }
+    const args = [];
+    for (const d of dirs) {
+      args.push('--add-dir', d);
+    }
+    return args;
+  }
+
+  async function dispatchViaAgyCli(cid, promptText, convMeta) {
+    const { effectiveAgyBin } = resolveLsConfig();
+    const addDirArgs = buildAddDirArgs(cid);
+
+    // 1. Try resuming the exact conversation ID directly in agy CLI
+    const resumeArgs = [
+      ...addDirArgs,
+      '--conversation',
+      cid,
+      '--output-format',
+      'json',
+      `--print=${promptText}`,
+    ];
+    log(`[send] Dispatching via agy CLI (${effectiveAgyBin}) to conversation ${cid}`);
+    const first = await execAgyPrint(effectiveAgyBin, resumeArgs);
+
+    if (first.enoent) {
+      log(`[send] agy CLI not found at "${effectiveAgyBin}"`);
+      return {
+        ok: false,
+        status: 503,
+        error: 'AGY_CLI_NOT_FOUND',
+        message:
+          '找不到 agy CLI，請確認主機已安裝 Antigravity CLI 或於設定指定 cyberPantheonRemote.agyPath。',
+      };
+    }
+
+    if (first.code === 0 && first.parsed && first.parsed.status === 'SUCCESS') {
+      const replyText = String(first.parsed.response || '').trim();
+      if (replyText) {
+        appendRelayMessage(cid, paths.brainDir, {
+          role: 'assistant',
+          text: replyText,
+          deliveryMethod: 'agy_cli_resume',
+        });
+        onRemoteReply({ conversationId: cid, text: replyText, deliveryMethod: 'agy_cli_resume' });
+      }
+      return {
+        ok: true,
+        status: 200,
+        conversationId: cid,
+        delivered: true,
+        deliveryMethod: 'agy_cli_resume',
+        response: replyText,
+      };
+    }
+
+    const combinedErr = `${first.parsed?.error || ''} ${first.stderr || ''} ${first.errorMessage || ''}`;
+    const isTrajectoryMissing = /trajectory not found|not_found|not found/i.test(combinedErr);
+
+    // 2. For IDE-managed conversations whose trajectory is not in CLI store, dispatch in same workspace
+    //    with conversation title & latest context so the user's instruction actually executes cleanly.
+    if (isTrajectoryMissing) {
+      const recentMsgs = readRecentMessages(cid, paths.brainDir, 12)
+        .filter((m) => !/^(GENERIC|SYSTEM_MESSAGE|CHECKPOINT)$/i.test(m.role))
+        .slice(-3);
+      const contextLines = recentMsgs
+        .map((m) => `[${m.role}]: ${String(m.text || '').slice(0, 320)}`)
+        .join('\n');
+      const title = convMeta?.title || cid.slice(0, 8);
+      const contextualPrompt = contextLines
+        ? `[Mobile Remote instruction for conversation "${title}" (${cid})]\nRecent context:\n${contextLines}\n\nUser instruction:\n${promptText}`
+        : `[Mobile Remote instruction for conversation "${title}" (${cid})]\n\n${promptText}`;
+
+      const fallbackArgs = [
+        ...addDirArgs,
+        '--output-format',
+        'json',
+        `--print=${contextualPrompt}`,
+      ];
+      log(`[send] Conversation ${cid} not in CLI trajectory store; executing in workspace via agy CLI`);
+      const second = await execAgyPrint(effectiveAgyBin, fallbackArgs);
+      if (second.code === 0 && second.parsed && second.parsed.status === 'SUCCESS') {
+        const replyText = String(second.parsed.response || '').trim();
+        if (replyText) {
+          appendRelayMessage(cid, paths.brainDir, {
+            role: 'assistant',
+            text: replyText,
+            deliveryMethod: 'agy_cli_workspace',
+          });
+          onRemoteReply({
+            conversationId: cid,
+            text: replyText,
+            deliveryMethod: 'agy_cli_workspace',
+            cliConversationId: second.parsed.conversation_id || null,
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          conversationId: cid,
+          cliConversationId: second.parsed.conversation_id || null,
+          delivered: true,
+          deliveryMethod: 'agy_cli_workspace',
+          response: replyText,
+        };
+      }
+      const errDetail = String(
+        second.parsed?.error || second.stderr || second.errorMessage || 'agy CLI execution failed'
+      ).trim();
+      log(`[send] agy CLI workspace dispatch failed: ${errDetail}`);
+      return {
+        ok: false,
+        status: 502,
+        error: 'AGY_CLI_SEND_FAILED',
+        message: errDetail,
+      };
+    }
+
+    const detail = String(
+      first.parsed?.error || first.stderr || first.errorMessage || 'agy CLI execution failed'
+    ).trim();
+    log(`[send] agy CLI send failed: ${detail}`);
+    return {
+      ok: false,
+      status: 502,
+      error: 'AGY_CLI_SEND_FAILED',
+      message: detail,
+    };
+  }
+
   async function sendConversationMessage(cid, promptText) {
     if (typeof overrides.onSend === 'function') {
       return overrides.onSend(cid, promptText);
     }
 
-    const lsAddr = (process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
-    const csrf = (process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
-    if (!lsAddr) {
-      return {
-        ok: false,
-        status: 503,
-        error: 'ANTIGRAVITY_LS_UNAVAILABLE',
-        message: 'Antigravity Language Server address is not exposed in this extension host environment.',
-      };
+    const status = getStatus();
+    const convMeta = status.conversations.find((c) => c.id === cid || c.id.startsWith(cid)) || null;
+    const resolvedCid = convMeta ? convMeta.id : cid;
+
+    // Tier 1: Dynamically check official ConversationService if LS address is exposed
+    const { lsAddr, csrf } = resolveLsConfig();
+    if (lsAddr) {
+      try {
+        const resp = await fetch(`http://${lsAddr}/product.v1.ConversationService/SendMessage`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Connect-Protocol-Version': '1',
+            ...(csrf ? { 'x-antigravity-csrf-token': csrf } : {}),
+          },
+          body: JSON.stringify({
+            conversationId: resolvedCid,
+            text: promptText,
+          }),
+        });
+        if (resp.ok) {
+          log(`[send] Delivered via ConversationService (${lsAddr}) to ${resolvedCid}`);
+          return {
+            ok: true,
+            status: 200,
+            conversationId: resolvedCid,
+            delivered: true,
+            deliveryMethod: 'conversation_service',
+          };
+        }
+        log(`[send] ConversationService returned HTTP ${resp.status}; falling back to agy CLI`);
+      } catch (err) {
+        log(`[send] ConversationService unreachable (${err?.message}); falling back to agy CLI`);
+      }
     }
 
-    const resp = await fetch(`http://${lsAddr}/product.v1.ConversationService/SendMessage`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Connect-Protocol-Version': '1',
-        ...(csrf ? { 'x-antigravity-csrf-token': csrf } : {}),
-      },
-      body: JSON.stringify({
-        conversationId: cid,
-        text: promptText,
-      }),
+    // Record user's mobile message immediately in relay log so Chat UI shows it right away
+    appendRelayMessage(resolvedCid, paths.brainDir, {
+      role: 'user',
+      text: promptText,
+      deliveryMethod: 'agy_cli',
     });
 
-    if (!resp.ok) {
-      const detail = await resp.text().catch(() => '');
-      return {
-        ok: false,
-        status: resp.status,
-        error: 'LS_SEND_FAILED',
-        message: detail || `Language Server returned HTTP ${resp.status}`,
-      };
+    // Tier 2: Official agy CLI execution (works in Extension Host with zero LS env vars).
+    // Wait up to waitMs for fast replies; if still running, return 202 accepted and push reply via WS when done!
+    const waitMs = typeof overrides.agySyncWaitMs === 'number' ? overrides.agySyncWaitMs : 3500;
+    const execPromise = dispatchViaAgyCli(resolvedCid, promptText, convMeta);
+
+    if (waitMs <= 0) {
+      return execPromise;
     }
-    return { ok: true, status: 200, conversationId: cid, delivered: true };
+
+    const raceResult = await Promise.race([
+      execPromise.then((res) => ({ settled: true, res })),
+      new Promise((resolve) => setTimeout(() => resolve({ settled: false }), waitMs)),
+    ]);
+
+    if (raceResult.settled) {
+      return raceResult.res;
+    }
+
+    // Still running in background; keep promise handled and let WS push completion
+    execPromise.catch((err) => {
+      log(`[send] Background agy CLI error: ${err?.message || err}`);
+    });
+    return {
+      ok: true,
+      status: 202,
+      conversationId: resolvedCid,
+      delivered: true,
+      pending: true,
+      deliveryMethod: 'agy_cli',
+      message: '已送出至 Antigravity CLI 執行中，回覆完成後將自動顯示。',
+    };
   }
 
   function getAllowedMediaRoots() {

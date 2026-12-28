@@ -39,6 +39,8 @@ class RemoteApiClient {
       {
         'Authorization': 'Bearer ${config.token}',
         'X-Remote-Username': config.username.trim(),
+        if (config.clientId.trim().isNotEmpty)
+          'X-Remote-Client-Id': config.clientId.trim(),
         'Content-Type': 'application/json',
         if (checkUnique) 'X-Remote-Check-Unique': '1',
         if (refreshQuota) 'X-Remote-Refresh-Quota': '1',
@@ -100,7 +102,7 @@ class RemoteApiClient {
 
   Future<List<ConversationMessage>> fetchMessages(
     String conversationId, {
-    int limit = 40,
+    int limit = 80,
   }) async {
     final uri = Uri.parse(
       '${config.resolvedHttpBase}/api/conversations/${Uri.encodeComponent(conversationId)}?limit=$limit',

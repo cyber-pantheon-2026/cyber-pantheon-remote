@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Normalizes a user-entered IP address or URL to its canonical host string
@@ -52,6 +53,7 @@ class LastConnectionSnapshot {
   final int port;
   final String? ipKey;
   final String? tokenKey;
+  final String clientId;
 
   /// Non-empty ONLY when the previously used token exists in `savedTokens`.
   /// If the last login used an unsaved raw token, this is intentionally empty (Placeholder Only).
@@ -63,6 +65,7 @@ class LastConnectionSnapshot {
     required this.port,
     this.ipKey,
     this.tokenKey,
+    this.clientId = '',
     this.resolvedToken = '',
   });
 }
@@ -110,6 +113,7 @@ class SavedKvStore {
   static const String lastIpKeyStorageKey = 'cp_remote_last_ip_key';
   static const String lastTokenKeyStorageKey = 'cp_remote_last_token_key';
   static const String lastTokenValueStorageKey = 'cp_remote_token';
+  static const String clientIdStorageKey = 'cp_remote_client_id';
 
   final SharedPreferences? _injectedPrefs;
 
@@ -117,6 +121,19 @@ class SavedKvStore {
 
   Future<SharedPreferences> _getPrefs() async {
     return _injectedPrefs ?? SharedPreferences.getInstance();
+  }
+
+  /// Returns a persistent per-install client ID so same-device auto-reconnects
+  /// (after app restart or phone sleep) cleanly reclaim their WebSocket session.
+  Future<String> getOrCreateClientId() async {
+    final prefs = await _getPrefs();
+    final existing = (prefs.getString(clientIdStorageKey) ?? '').trim();
+    if (existing.isNotEmpty) return existing;
+    final rng = Random.secure();
+    final bytes = List<int>.generate(8, (_) => rng.nextInt(256));
+    final generated = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    await prefs.setString(clientIdStorageKey, generated);
+    return generated;
   }
 
   Future<Map<String, String>> _loadStringMap(String storageKey) async {
@@ -381,12 +398,14 @@ class SavedKvStore {
       }
     }
 
+    final clientId = await getOrCreateClientId();
     return LastConnectionSnapshot(
       username: username,
       ipAddress: ip,
       port: port,
       ipKey: lastIpKey,
       tokenKey: resolvedTokenKey,
+      clientId: clientId,
       resolvedToken: resolvedToken,
     );
   }

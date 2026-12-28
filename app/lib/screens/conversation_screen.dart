@@ -1,100 +1,151 @@
+import 'dart:async';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:markdown/markdown.dart' as md;
 import 'package:url_launcher/url_launcher.dart';
 import '../models/remote_models.dart';
 import '../services/remote_api.dart';
 import '../widgets/image_preview_widgets.dart';
 
+typedef ExternalUrlLauncher = Future<bool> Function(Uri uri);
+typedef LocalImageLightboxOpener = Future<void> Function(
+  BuildContext context,
+  ImageAttachmentRef image,
+);
+
 class ConversationScreen extends StatefulWidget {
   final ServerConfig config;
   final ConversationItem conversation;
   final List<ConversationItem> allConversations;
+  final Stream<Map<String, dynamic>>? wsEvents;
+  final List<ConversationMessage>? initialMessages;
+  final ExternalUrlLauncher? externalUrlLauncher;
+  final LocalImageLightboxOpener? localImageOpener;
 
   const ConversationScreen({
     super.key,
     required this.config,
     required this.conversation,
     this.allConversations = const [],
+    this.wsEvents,
+    this.initialMessages,
+    this.externalUrlLauncher,
+    this.localImageOpener,
   });
 
   @override
   State<ConversationScreen> createState() => _ConversationScreenState();
 }
 
-class _ConversationScreenState extends State<ConversationScreen> {
+class _ConversationScreenState extends State<ConversationScreen>
+    with WidgetsBindingObserver {
   late final RemoteApiClient _api;
   final TextEditingController _promptController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
   final ImagePicker _imagePicker = ImagePicker();
+  StreamSubscription<Map<String, dynamic>>? _wsEventSub;
 
   List<ConversationMessage> _messages = const [];
   final List<PendingAttachment> _attachments = [];
+  final Set<String> _foldedMessageKeys = <String>{};
+  bool _showSystemMessages = false;
   bool _loading = true;
   bool _sending = false;
-  bool _initialScrolled = false;
   String? _error;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _api = RemoteApiClient(widget.config);
-    _loadMessages(jumpToBottom: true);
+
+    if (widget.initialMessages != null) {
+      _messages = List<ConversationMessage>.from(widget.initialMessages!);
+      _loading = false;
+    } else {
+      _loadMessages();
+    }
+
+    _wsEventSub = widget.wsEvents?.listen((evt) {
+      if (!mounted) return;
+      final cid = (evt['conversationId'] ?? '').toString();
+      if (cid.isEmpty || cid == widget.conversation.id) {
+        _loadMessages(silent: true);
+      }
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed &&
+        mounted &&
+        widget.initialMessages == null) {
+      _loadMessages(silent: true);
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _wsEventSub?.cancel();
     _promptController.dispose();
     _scrollController.dispose();
     super.dispose();
   }
 
-  bool get _isNearBottom {
-    if (!_scrollController.hasClients) return true;
-    final pos = _scrollController.position;
-    return (pos.maxScrollExtent - pos.pixels) <= 140;
+  List<ConversationMessage> get _visibleMessages {
+    if (_showSystemMessages) return _messages;
+    return _messages.where((m) => !isSystemNoiseMessage(m)).toList();
   }
 
+  int get _hiddenSystemCount =>
+      _messages.where((m) => isSystemNoiseMessage(m)).length;
+
+  String _messageStableKey(ConversationMessage msg, int chronologicalIndex) {
+    final ts = msg.timestamp ?? '';
+    final head = msg.text.length > 24 ? msg.text.substring(0, 24) : msg.text;
+    return '$chronologicalIndex|${msg.role}|$ts|$head';
+  }
+
+  /// With `reverse: true`, scroll offset `0.0` is ALWAYS pinned to the exact bottom
+  /// (the newest message), even while images or Markdown load asynchronously above!
   void _scrollToBottom({bool immediate = false}) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scrollController.hasClients) return;
-      final target = _scrollController.position.maxScrollExtent;
       if (immediate) {
-        _scrollController.jumpTo(target);
+        _scrollController.jumpTo(0.0);
       } else {
         _scrollController.animateTo(
-          target,
-          duration: const Duration(milliseconds: 260),
+          0.0,
+          duration: const Duration(milliseconds: 240),
           curve: Curves.easeOut,
         );
       }
     });
   }
 
-  Future<void> _loadMessages({bool jumpToBottom = false}) async {
-    final wasNearBottom = _isNearBottom;
-    setState(() {
-      _loading = _messages.isEmpty;
-      _error = null;
-    });
+  Future<void> _loadMessages({bool silent = false}) async {
+    if (!silent) {
+      setState(() {
+        _loading = _messages.isEmpty;
+        _error = null;
+      });
+    }
     try {
-      final msgs = await _api.fetchMessages(widget.conversation.id, limit: 50);
+      final msgs = await _api.fetchMessages(widget.conversation.id, limit: 80);
       if (!mounted) return;
       setState(() {
         _messages = msgs;
         _loading = false;
       });
-      if (jumpToBottom || !_initialScrolled) {
-        _initialScrolled = true;
-        _scrollToBottom(immediate: true);
-      } else if (wasNearBottom) {
-        _scrollToBottom();
-      }
     } catch (err) {
       if (!mounted) return;
       setState(() {
-        _error = err.toString().replaceFirst('Exception: ', '');
+        if (!silent) {
+          _error = err.toString().replaceFirst('Exception: ', '');
+        }
         _loading = false;
       });
     }
@@ -193,20 +244,28 @@ class _ConversationScreenState extends State<ConversationScreen> {
         res = await _api.sendCommand(widget.conversation.id, prompt);
       }
       if (!mounted) return;
-      _promptController.clear();
-      setState(() => _attachments.clear());
       final ok = res['ok'] == true || res['delivered'] == true;
+      if (ok) {
+        _promptController.clear();
+        setState(() => _attachments.clear());
+      }
+      final serverMsg = (res['message'] ?? '').toString().trim();
+      final errCode = (res['error'] ?? '').toString().trim();
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
             ok
-                ? '已送出至 Antigravity (${widget.conversation.shortId})'
-                : '伺服器回應: ${res['error'] ?? res.toString()}',
+                ? (res['pending'] == true
+                    ? '已送出至 Antigravity CLI 執行中…'
+                    : '已送出至 Antigravity (${widget.conversation.shortId})')
+                : '傳送失敗：${serverMsg.isNotEmpty ? serverMsg : errCode}',
           ),
         ),
       );
-      await _loadMessages(jumpToBottom: false);
-      _scrollToBottom();
+      if (ok) {
+        await _loadMessages(silent: true);
+        _scrollToBottom();
+      }
     } catch (err) {
       if (!mounted) return;
       setState(() {
@@ -244,33 +303,63 @@ class _ConversationScreenState extends State<ConversationScreen> {
             config: widget.config,
             conversation: nextConv,
             allConversations: widget.allConversations,
+            wsEvents: widget.wsEvents,
           ),
         ),
       );
       return;
     }
 
-    // Open local file:// or absolute image paths directly in the fullscreen lightbox modal
+    // Local image links (file:///...png|jpg|webp|gif or /abs/path/...png) open fullscreen Lightbox
     final imgPath = normalizeImagePathCandidate(cleanHref);
     if (imgPath != null) {
       if (!mounted) return;
       final label = text.trim().isNotEmpty ? text.trim() : imgPath.split('/').last;
-      await showImageLightboxModal(
-        context,
-        images: [ImageAttachmentRef(path: imgPath, name: label)],
-        fetcher: _api.fetchMediaBytes,
-      );
+      final ref = ImageAttachmentRef(path: imgPath, name: label);
+      if (widget.localImageOpener != null) {
+        await widget.localImageOpener!(context, ref);
+      } else {
+        await showImageLightboxModal(
+          context,
+          images: [ref],
+          fetcher: _api.fetchMediaBytes,
+        );
+      }
       return;
     }
 
     final uri = Uri.tryParse(cleanHref);
-    if (uri != null && (uri.scheme == 'http' || uri.scheme == 'https')) {
-      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    if (uri != null &&
+        (uri.scheme == 'http' || uri.scheme == 'https' || uri.scheme == 'mailto')) {
+      final launched = widget.externalUrlLauncher != null
+          ? await widget.externalUrlLauncher!(uri)
+          : await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (!launched && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('無法開啟外部連結：$cleanHref')),
+        );
+      }
     }
+  }
+
+  void _foldAllVisible() {
+    final visible = _visibleMessages;
+    setState(() {
+      for (var i = 0; i < visible.length; i++) {
+        _foldedMessageKeys.add(_messageStableKey(visible[i], i));
+      }
+    });
+  }
+
+  void _expandAllVisible() {
+    setState(() => _foldedMessageKeys.clear());
   }
 
   @override
   Widget build(BuildContext context) {
+    final visibleMessages = _visibleMessages;
+    final hiddenCount = _hiddenSystemCount;
+
     return Scaffold(
       appBar: AppBar(
         title: Column(
@@ -290,14 +379,62 @@ class _ConversationScreenState extends State<ConversationScreen> {
         ),
         actions: [
           IconButton(
-            tooltip: 'Jump to latest',
+            key: const Key('chat_jump_bottom_button'),
+            tooltip: '跳至最新訊息',
             icon: const Icon(Icons.arrow_downward_rounded),
             onPressed: () => _scrollToBottom(),
           ),
           IconButton(
-            tooltip: 'Reload transcript',
+            tooltip: '重新載入對話',
             icon: const Icon(Icons.refresh),
             onPressed: () => _loadMessages(),
+          ),
+          PopupMenuButton<String>(
+            key: const Key('chat_options_menu'),
+            tooltip: '顯示設定',
+            icon: const Icon(Icons.more_vert_rounded),
+            onSelected: (value) {
+              if (value == 'toggle_system') {
+                setState(() => _showSystemMessages = !_showSystemMessages);
+              } else if (value == 'fold_all') {
+                _foldAllVisible();
+              } else if (value == 'expand_all') {
+                _expandAllVisible();
+              }
+            },
+            itemBuilder: (_) => [
+              CheckedPopupMenuItem<String>(
+                key: const Key('chat_toggle_system_item'),
+                value: 'toggle_system',
+                checked: _showSystemMessages,
+                child: Text(
+                  hiddenCount > 0
+                      ? '顯示系統 / GENERIC 訊息 ($hiddenCount)'
+                      : '顯示系統 / GENERIC 訊息',
+                ),
+              ),
+              const PopupMenuDivider(),
+              const PopupMenuItem<String>(
+                value: 'fold_all',
+                child: Row(
+                  children: [
+                    Icon(Icons.unfold_less_rounded, size: 18),
+                    SizedBox(width: 10),
+                    Text('全部折疊'),
+                  ],
+                ),
+              ),
+              const PopupMenuItem<String>(
+                value: 'expand_all',
+                child: Row(
+                  children: [
+                    Icon(Icons.unfold_more_rounded, size: 18),
+                    SizedBox(width: 10),
+                    Text('全部展開'),
+                  ],
+                ),
+              ),
+            ],
           ),
         ],
       ),
@@ -318,20 +455,39 @@ class _ConversationScreenState extends State<ConversationScreen> {
                 ? const Center(child: CircularProgressIndicator())
                 : RefreshIndicator(
                     onRefresh: () => _loadMessages(),
-                    child: _messages.isEmpty
+                    child: visibleMessages.isEmpty
                         ? ListView(
                             controller: _scrollController,
                             padding: const EdgeInsets.fromLTRB(14, 14, 14, 24),
-                            children: const [
-                              SizedBox(height: 80),
-                              Center(child: Text('No recent transcript messages.')),
+                            children: [
+                              const SizedBox(height: 80),
+                              Center(
+                                child: Text(
+                                  hiddenCount > 0
+                                      ? '目前僅有 $hiddenCount 則系統 / GENERIC 訊息（已隱藏）。\n可從右上選單開啟顯示。'
+                                      : 'No recent transcript messages.',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    color: Colors.white.withValues(alpha: 0.7),
+                                  ),
+                                ),
+                              ),
                             ],
                           )
+                        // Standard chat architecture (`reverse: true`):
+                        // scroll offset 0.0 is permanently anchored to the bottom of the latest message.
                         : ListView.builder(
+                            key: const Key('chat_message_listview'),
                             controller: _scrollController,
-                            padding: const EdgeInsets.fromLTRB(14, 14, 14, 24),
-                            itemCount: _messages.length,
-                            itemBuilder: (_, index) => _buildBubble(_messages[index]),
+                            reverse: true,
+                            padding: const EdgeInsets.fromLTRB(14, 14, 14, 16),
+                            itemCount: visibleMessages.length,
+                            itemBuilder: (_, reversedIdx) {
+                              final chronoIdx = visibleMessages.length - 1 - reversedIdx;
+                              final msg = visibleMessages[chronoIdx];
+                              final msgKey = _messageStableKey(msg, chronoIdx);
+                              return _buildBubble(msg, msgKey, chronoIdx);
+                            },
                           ),
                   ),
           ),
@@ -464,8 +620,13 @@ class _ConversationScreenState extends State<ConversationScreen> {
     );
   }
 
-  Widget _buildBubble(ConversationMessage msg) {
-    final isUser = msg.role == 'user';
+  Widget _buildBubble(ConversationMessage msg, String msgKey, int chronoIdx) {
+    final isUser = isUserMessageRole(msg.role);
+    final isSystem = isSystemNoiseMessage(msg);
+    final isFolded = _foldedMessageKeys.contains(msgKey);
+    final cleanedText = cleanDisplayMessageText(msg);
+    final relTime = formatRelativeTime(msg.timestamp);
+
     final mdStyle = MarkdownStyleSheet.fromTheme(Theme.of(context)).copyWith(
       p: const TextStyle(fontSize: 13.5, height: 1.45, color: Color(0xFFF4EAD8)),
       h1: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white),
@@ -490,6 +651,7 @@ class _ConversationScreenState extends State<ConversationScreen> {
       a: const TextStyle(
         color: Color(0xFF4FACFE),
         decoration: TextDecoration.underline,
+        decorationColor: Color(0xFF4FACFE),
       ),
     );
 
@@ -497,39 +659,124 @@ class _ConversationScreenState extends State<ConversationScreen> {
       alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
       child: Container(
         margin: const EdgeInsets.only(bottom: 10),
-        padding: const EdgeInsets.all(12),
         constraints: const BoxConstraints(maxWidth: 560),
         decoration: BoxDecoration(
           color: isUser
               ? const Color(0xFF8B5CF6).withValues(alpha: 0.25)
-              : const Color(0xFF1C1429),
+              : (isSystem ? const Color(0xFF161022) : const Color(0xFF1C1429)),
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
-            color: isUser ? const Color(0xFF8B5CF6) : const Color(0xFF34254D),
+            color: isUser
+                ? const Color(0xFF8B5CF6)
+                : (isSystem ? const Color(0xFF2B2040) : const Color(0xFF34254D)),
           ),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              msg.role.toUpperCase(),
-              style: TextStyle(
-                fontSize: 10,
-                fontWeight: FontWeight.bold,
-                color: isUser ? const Color(0xFFFB7299) : const Color(0xFF4FACFE),
+            // Clickable header bar for Fold In / Fold Out
+            InkWell(
+              key: Key('msg_fold_header_$chronoIdx'),
+              borderRadius: BorderRadius.vertical(
+                top: const Radius.circular(11),
+                bottom: isFolded ? const Radius.circular(11) : Radius.zero,
+              ),
+              onTap: () {
+                setState(() {
+                  if (isFolded) {
+                    _foldedMessageKeys.remove(msgKey);
+                  } else {
+                    _foldedMessageKeys.add(msgKey);
+                  }
+                });
+              },
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 9, 8, 7),
+                child: Row(
+                  children: [
+                    Text(
+                      displayRoleLabel(msg),
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.bold,
+                        letterSpacing: 0.4,
+                        color: isUser
+                            ? const Color(0xFFFB7299)
+                            : (isSystem ? Colors.white54 : const Color(0xFF4FACFE)),
+                      ),
+                    ),
+                    if (relTime.isNotEmpty) ...[
+                      const SizedBox(width: 6),
+                      Text(
+                        '· $relTime',
+                        style: TextStyle(
+                          fontSize: 10,
+                          color: Colors.white.withValues(alpha: 0.48),
+                        ),
+                      ),
+                    ],
+                    if (isFolded && msg.images.isNotEmpty) ...[
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF4FACFE).withValues(alpha: 0.16),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          '${msg.images.length} 圖',
+                          style: const TextStyle(
+                            fontSize: 9.5,
+                            color: Color(0xFF7DD3FC),
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                    const Spacer(),
+                    Icon(
+                      isFolded ? Icons.expand_more_rounded : Icons.expand_less_rounded,
+                      size: 18,
+                      color: Colors.white.withValues(alpha: 0.65),
+                    ),
+                  ],
+                ),
               ),
             ),
-            const SizedBox(height: 6),
-            MarkdownBody(
-              data: msg.text,
-              selectable: true,
-              styleSheet: mdStyle,
-              onTapLink: _handleLinkTap,
-            ),
-            if (msg.images.isNotEmpty)
-              InlineImageStrip(
-                images: msg.images,
-                fetcher: _api.fetchMediaBytes,
+            if (isFolded)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+                child: Text(
+                  summarizeForFold(cleanedText),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    height: 1.35,
+                    color: Colors.white.withValues(alpha: 0.65),
+                  ),
+                ),
+              )
+            else
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    MarkdownBody(
+                      data: autoLinkBareUrlsForMarkdown(cleanedText),
+                      selectable: true,
+                      extensionSet: md.ExtensionSet.gitHubWeb,
+                      styleSheet: mdStyle,
+                      onTapLink: _handleLinkTap,
+                    ),
+                    if (msg.images.isNotEmpty)
+                      InlineImageStrip(
+                        images: msg.images,
+                        fetcher: _api.fetchMediaBytes,
+                      ),
+                  ],
+                ),
               ),
           ],
         ),

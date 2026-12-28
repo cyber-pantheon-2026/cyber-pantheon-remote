@@ -11,7 +11,7 @@ import serverMod from '../src/remoteServer.js';
 const { createAntigravityStore, parseAgyUsagePayload, extractImageRefsFromText } = storeMod;
 const { createRemoteServer } = serverMod;
 
-describe('Cyber Pantheon Remote Extension Server v1.3.0', () => {
+describe('Cyber Pantheon Remote Extension Server v1.6.0', () => {
   let tmpDir;
   let workspaceDir;
   let outsideDir;
@@ -168,12 +168,12 @@ describe('Cyber Pantheon Remote Extension Server v1.3.0', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('GET /health succeeds without authentication and reports v1.3.0', async () => {
+  it('GET /health succeeds without authentication and reports v1.6.0', async () => {
     const r = await fetch(`${baseUrl}/health`);
     assert.equal(r.status, 200);
     const j = await r.json();
     assert.equal(j.ok, true);
-    assert.equal(j.version, '1.3.0');
+    assert.equal(j.version, '1.6.0');
   });
 
   it('rejects missing token (401) and missing username (400 USERNAME_REQUIRED)', async () => {
@@ -444,5 +444,97 @@ describe('Cyber Pantheon Remote Extension Server v1.3.0', () => {
       extracted.map((x) => x.path),
       ['/media/p/b.png', '/tmp/c.gif', '/home/u/.user_uploaded/a.jpg']
     );
+  });
+
+  it('allows same-device clientId reconnect to reclaim session cleanly and responds to JSON ping/pong', async () => {
+    const ws1 = new WebSocket(`${wsUrl}?token=${TOKEN}&username=WakePhone&clientId=dev-abc-123`);
+    await new Promise((resolve, reject) => {
+      ws1.once('error', reject);
+      ws1.once('message', () => resolve());
+    });
+    assert.equal(srv.getClients().some((c) => c.username === 'WakePhone'), true);
+
+    // JSON ping receives pong
+    const pongPromise = new Promise((resolve) => {
+      ws1.on('message', (data) => {
+        const parsed = JSON.parse(data.toString());
+        if (parsed.type === 'pong') resolve(parsed);
+      });
+    });
+    ws1.send(JSON.stringify({ type: 'ping' }));
+    const pong = await pongPromise;
+    assert.equal(pong.type, 'pong');
+
+    // Same device wakes from sleep and reconnects with same clientId -> cleanly replaces old socket (4000)
+    const oldClosePromise = new Promise((resolve) => {
+      ws1.once('close', (code, reason) => resolve({ code, reason: reason.toString() }));
+    });
+    const ws2 = new WebSocket(`${wsUrl}?token=${TOKEN}&username=WakePhone&clientId=dev-abc-123`);
+    await new Promise((resolve, reject) => {
+      ws2.once('error', reject);
+      ws2.once('message', () => resolve());
+    });
+    const oldClose = await oldClosePromise;
+    assert.equal(oldClose.code, 4000);
+    assert.equal(oldClose.reason, 'SESSION_REPLACED');
+    assert.equal(srv.getClients().filter((c) => c.username === 'WakePhone').length, 1);
+
+    ws2.close();
+    await new Promise((resolve) => ws2.once('close', resolve));
+  });
+
+  it('dispatches messages via official agy CLI without ANTIGRAVITY_LS_ADDRESS (zero ANTIGRAVITY_LS_UNAVAILABLE) and merges relay messages', async () => {
+    const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+    delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    const calls = [];
+    const relayEvents = [];
+    try {
+      const cliStore = createAntigravityStore({
+        dbPath: path.join(tmpDir, 'conversation_summaries.db'),
+        brainDir: path.join(tmpDir, 'brain'),
+        allowedMediaRoots: [workspaceDir],
+        autoWarmQuota: false,
+        agySyncWaitMs: 0,
+        onRemoteReply: (evt) => relayEvents.push(evt),
+        runAgyPrint: async (_bin, args) => {
+          calls.push(args);
+          if (args.includes('--conversation')) {
+            return {
+              code: 1,
+              enoent: false,
+              stdout: '',
+              stderr: 'trajectory not found: conv-001',
+              parsed: { status: 'ERROR', error: 'trajectory not found: conv-001' },
+            };
+          }
+          return {
+            code: 0,
+            enoent: false,
+            stdout: '',
+            stderr: '',
+            parsed: {
+              conversation_id: 'cli-ws-999',
+              status: 'SUCCESS',
+              response: 'Executed cleanly via agy CLI!',
+            },
+          };
+        },
+      });
+
+      const res = await cliStore.sendConversationMessage('conv-001', 'Run smoke test');
+      assert.equal(res.ok, true);
+      assert.equal(res.delivered, true);
+      assert.equal(res.deliveryMethod, 'agy_cli_workspace');
+      assert.equal(res.response, 'Executed cleanly via agy CLI!');
+      assert.equal(calls.length, 2);
+      assert.equal(relayEvents.length, 1);
+
+      // Verify both user prompt and AI reply appear in getConversationDetail()
+      const detail = cliStore.getConversationDetail('conv-001', 50);
+      assert.ok(detail.messages.some((m) => m.text.includes('Run smoke test')));
+      assert.ok(detail.messages.some((m) => m.text.includes('Executed cleanly via agy CLI!')));
+    } finally {
+      if (prevLs !== undefined) process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+    }
   });
 });
